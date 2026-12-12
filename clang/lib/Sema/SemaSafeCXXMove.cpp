@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Safe C++ (-fsafe-cxx): after std::move(x), x may not be used until it is
-// assigned again.
+// Safe C++ (-fsafe-cxx): after std::move(x), static_cast<T&&>(x) or any other
+// move of x, x may not be used until it is assigned again.
 //
 //===----------------------------------------------------------------------===//
 
@@ -64,6 +64,30 @@ class MoveChecker {
            MD->getName() == "clear" && MD->getNumParams() == 0;
   }
 
+  // What makes a move is turning a local lvalue into an xvalue, not the name
+  // std::move: static_cast<T&&>(x), std::forward<T>(x) with T not a
+  // reference, std::move(x), or any helper that returns T&& for its one
+  // argument. Keying on the name let static_cast<T&&>(x) move silently.
+  // C-style and functional casts to a reference type are banned already;
+  // they would match here too.
+  std::optional<unsigned> movedFrom(const Stmt *St) {
+    const auto *E = dyn_cast<Expr>(St);
+    if (!E || !E->isXValue())
+      return std::nullopt;
+    const Expr *Operand = nullptr;
+    if (const auto *Cast = dyn_cast<ExplicitCastExpr>(E))
+      Operand = Cast->getSubExpr();
+    else if (const auto *CE = dyn_cast<CallExpr>(E);
+             CE && CE->getNumArgs() == 1)
+      Operand = CE->getArg(0);
+    // The operand must still be an lvalue: a structured binding calls
+    // get<I>(e) on an xvalue of its hidden variable once per name, and each
+    // of those takes one element, not the whole object.
+    if (!Operand || !Operand->IgnoreParens()->isLValue())
+      return std::nullopt;
+    return tracked(Operand);
+  }
+
   void collect(const Stmt *St) {
     // A variable declared in a loop is a new object on each iteration.
     if (const auto *DS = dyn_cast<DeclStmt>(St)) {
@@ -77,12 +101,9 @@ class MoveChecker {
         }
       return;
     }
+    if (auto I = movedFrom(St))
+      Moves[St] = *I;
     if (const auto *CE = dyn_cast<CallExpr>(St)) {
-      const FunctionDecl *FD = CE->getDirectCallee();
-      if (FD && FD->isInStdNamespace() && FD->getIdentifier() &&
-          FD->getName() == "move" && CE->getNumArgs() == 1)
-        if (auto I = tracked(CE->getArg(0)))
-          Moves[St] = *I;
       if (auto A = lifetimes::getAssignmentOperands(CE);
           A && !A->ThroughPointer)
         if (auto I = tracked(A->Obj)) {
