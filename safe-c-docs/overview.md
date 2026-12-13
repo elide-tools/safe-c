@@ -225,5 +225,5 @@ Ported libraries: jsmn, inih, parson, puff (zlib's reference inflate) and cJSON 
 
 Not counted: 120 need an input the harness does not give (a random value, a file, a socket), and 194 are not bugs on this target (32-bit-only overflows, floating-point division, buffers that stay terminated). 3,192 cases do not build after porting: they use idioms Safe C has no rule for yet (an array of borrowed pointers, a pointer to a borrowed pointer that the callee frees, a library struct copied as bytes, wide-format printing), or set data only on one path. Every trap counted is one of Safe C's own checks (the harness tells them from the platform's).
 
-A case counts only when Safe C gives a compile error or traps at the bug. [Full table, the port and the exclusions](safe-c-docs/results.md).
+A case counts only when Safe C gives a compile error or traps at the bug. [Full table, the port and the exclusions](results.md).
 <!-- end generated:summary -->
