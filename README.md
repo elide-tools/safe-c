@@ -3,13 +3,19 @@
   <img src="safe-c-docs/assets/logo-cxx.svg" alt="Safe C++" width="96">
 </p>
 
-# Safe C and Safe C++
+<h1 align="center">Memory safe C and C++, checked at compile time</h1>
 
-A static analyzer that checks C and C++ for memory safety at compile time. Run it next to the compiler you use today, or compile with it. Built on ISO C, ISO C++ and Clang.
+<p align="center">A verifiably safe subset of ISO C and C++. Advanced analysis finds memory bugs at compile time, like Rust.</p>
 
-The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
+<p align="center">
+  <a href="https://safe-c-project.github.io/playground/"><b>Try it in the browser</b></a> ·
+  <a href="https://safe-c-project.github.io/docs/install/"><b>Get started</b></a> ·
+  <a href="https://safe-c-project.github.io/docs/"><b>Docs</b></a>
+</p>
 
-**Status:** alpha, ready for testing. [Try it in the browser](https://safe-c-project.github.io/playground/).
+<p align="center"><sub>Currently in alpha · Built on ISO C, ISO C++ and Clang</sub></p>
+
+Safe C and Safe C++ are a static analyzer you run next to the compiler you use today, or a compiler you build with. The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
 
 <p align="center">
   <img src="safe-c-docs/assets/error-c.svg" alt="safecc rejects reading score after free(score); clang -Wall -Wextra gives no warning" width="410">
