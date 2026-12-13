@@ -21,6 +21,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Allocator.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace clang::lifetimes::internal {
@@ -247,7 +248,7 @@ public:
 class LoanManager {
 
 public:
-  LoanManager() = default;
+  explicit LoanManager(llvm::BumpPtrAllocator &Alloc) : LoanAllocator(Alloc) {}
 
   Loan *createLoan(AccessPath Path, const Expr *IssueExpr = nullptr) {
     void *Mem = LoanAllocator.Allocate<Loan>();
@@ -347,7 +348,7 @@ private:
   llvm::SmallVector<const Loan *> AllLoans;
   llvm::DenseSet<unsigned> ParamTargetsLoans;
   llvm::DenseSet<unsigned> ThisTargetsLoans;
-  llvm::BumpPtrAllocator LoanAllocator;
+  llvm::BumpPtrAllocator &LoanAllocator;
 };
 } // namespace clang::lifetimes::internal
 

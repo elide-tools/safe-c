@@ -460,6 +460,15 @@ bool ThreadPlanStepOut::ShouldStop(Event *event_ptr) {
     if (InvokeShouldStopHereCallback(eFrameCompareOlder, m_status)) {
       SetPlanComplete();
     } else {
+      // Delete our original step out to breakpoint here, since it
+      // has served its purpose, and will just cause unnecessary stops if the
+      // function this step was returning immediately to gets called on the way
+      // out of any of the functions as lldb steps out further past.
+      if (m_return_bp_id != LLDB_INVALID_BREAK_ID) {
+        GetTarget().RemoveBreakpointByID(m_return_bp_id);
+        m_return_bp_id = LLDB_INVALID_BREAK_ID;
+      }
+
       m_step_out_further_plan_sp =
           QueueStepOutFromHerePlan(m_flags, eFrameCompareOlder, m_status);
       if (!m_step_out_further_plan_sp) {
@@ -623,8 +632,8 @@ void ThreadPlanStepOut::CalculateReturnValue() {
       if (!frame_sp)
           return;
 
-      m_swift_error_return =
-            swift_runtime->GetErrorReturnLocationAfterReturn(frame_sp);
+      m_swift_error_return = swift_runtime->GetErrorReturnLocationAfterReturn(
+          frame_sp, m_immediate_step_from_function);
     }
     if (m_swift_error_return) {
       ConstString name("swift_thrown_error");
@@ -653,6 +662,15 @@ void ThreadPlanStepOut::CalculateReturnValue() {
         m_immediate_step_from_function->GetCompilerType()
             .GetFunctionReturnType();
     if (return_compiler_type) {
+      // Computing a type's size may require a type from the language runtime.
+      if (LanguageRuntime *runtime = m_process.GetLanguageRuntime(
+              return_compiler_type.GetMinimumLanguage())) {
+        std::optional<CompilerType> runtime_type = runtime->GetRuntimeType(
+            return_compiler_type,
+            ExecutionContextRef(&GetThread(), /*adopt_selected=*/false));
+        if (runtime_type && *runtime_type)
+          return_compiler_type = *runtime_type;
+      }
       lldb::ABISP abi_sp = m_process.GetABI();
       if (abi_sp)
         if (ValueObjectSP valobj_sp =

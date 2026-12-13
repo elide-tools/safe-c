@@ -12,6 +12,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/Basic/AtomicLineLogger.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/CharInfo.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticCAS.h"
@@ -54,7 +55,6 @@
 #include "clang/Serialization/SerializationDiagnostic.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CAS/ActionCache.h"
 #include "llvm/CAS/ObjectStore.h"
@@ -63,7 +63,6 @@
 #include "llvm/Support/AdvisoryLock.h"
 #include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/CrashRecoveryContext.h"
-#include "llvm/Support/Errc.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -181,8 +180,16 @@ bool CompilerInstance::createTarget() {
   // created. This complexity should be lifted elsewhere.
   getTarget().adjust(getDiagnostics(), getLangOpts(), getAuxTarget());
 
-  if (auto *Aux = getAuxTarget())
+  if (auto *Aux = getAuxTarget()) {
+    if (getLangOpts().CUDAIsDevice) {
+      // The host's alignment rules depend on its language options, such as
+      // -fclang-abi-compat. Adjust the host before the device copies them.
+      LangOptions HostLangOpts = getLangOpts();
+      HostLangOpts.CUDAIsDevice = false;
+      Aux->adjust(getDiagnostics(), HostLangOpts, &getTarget());
+    }
     getTarget().setAuxTarget(Aux);
+  }
 
   return true;
 }
@@ -499,7 +506,10 @@ void CompilerInstance::createPreprocessor(TranslationUnitKind TUKind) {
                                       /*IdentifierInfoLookup=*/nullptr,
                                       /*OwnsHeaderSearch=*/true, TUKind);
   getTarget().adjust(getDiagnostics(), getLangOpts(), getAuxTarget());
-  PP->Initialize(getTarget(), getAuxTarget());
+  if (!SharedBuiltins)
+    SharedBuiltins = std::make_shared<const Builtin::TargetBuiltins>(
+        getTarget(), getAuxTarget());
+  PP->Initialize(getTarget(), getAuxTarget(), SharedBuiltins);
 
   if (PPOpts.DetailedRecord)
     PP->createPreprocessingRecord();
@@ -655,8 +665,11 @@ struct ReadModuleNames : ASTReaderListener {
 class CompileCacheASTReaderHelper : public ASTReaderListener {
 public:
   CompileCacheASTReaderHelper(cas::ObjectStore &CAS, cas::ActionCache &Cache,
-                              ModuleCache &ModCache, DiagnosticsEngine &Diags)
-      : CAS(CAS), Cache(Cache), ModCache(ModCache), Diags(Diags) {}
+                              ModuleCache &ModCache,
+                              const PCHContainerReader &PCHContainerRdr,
+                              DiagnosticsEngine &Diags)
+      : CAS(CAS), Cache(Cache), ModCache(ModCache),
+        PCHContainerRdr(PCHContainerRdr), Diags(Diags) {}
 
   bool readCASFileSystemRootID(StringRef RootID, bool Complain) override;
   bool readIncludeTreeID(StringRef ID, bool Complain) override;
@@ -672,6 +685,7 @@ private:
   cas::ObjectStore &CAS;
   cas::ActionCache &Cache;
   ModuleCache &ModCache;
+  const PCHContainerReader &PCHContainerRdr;
   DiagnosticsEngine &Diags;
 };
 } // namespace
@@ -729,7 +743,7 @@ IntrusiveRefCntPtr<ASTReader> CompilerInstance::createPCHExternalASTSource(
 
   if (!ignoreCAS)
     Reader->addListener(std::make_unique<CompileCacheASTReaderHelper>(
-        CAS, Cache, ModCache, PP.getDiagnostics()));
+        CAS, Cache, ModCache, PCHContainerRdr, PP.getDiagnostics()));
 
   auto Listener = std::make_unique<ReadModuleNames>(PP);
   auto &ListenerRef = *Listener;
@@ -739,6 +753,9 @@ IntrusiveRefCntPtr<ASTReader> CompilerInstance::createPCHExternalASTSource(
   ModuleFileName ModuleFilename = ModuleFileName::makeExplicit(Path);
 
   if (PCHBuffer) {
+    // The in-memory module cache holds AST files extracted from their
+    // container.
+    PCHBuffer = PCHContainerRdr.ExtractPCH(std::move(PCHBuffer));
     off_t PCHBufferSize = PCHBuffer->getBufferSize();
     Reader->getModuleManager().getModuleCache().getInMemoryModuleCache().addPCM(
         Path, std::move(PCHBuffer), PCHBufferSize, /*ModTime=*/0);
@@ -1534,6 +1551,10 @@ std::unique_ptr<CompilerInstance> CompilerInstance::cloneForModuleCompileImpl(
       std::move(Invocation), getPCHContainerOperations(), std::move(ModCache));
   auto &Instance = *InstancePtr;
 
+  // The module build has the same targets as this instance, so it can use
+  // the same builtins.
+  Instance.SharedBuiltins = SharedBuiltins;
+
   auto &Inv = Instance.getInvocation();
 
   if (CAS)
@@ -1844,28 +1865,6 @@ static bool readASTAfterCompileModule(CompilerInstance &ImportingInstance,
   return false;
 }
 
-namespace {
-/// A buffer exposing a sub-range of an owned buffer.
-class SubMemoryBuffer : public llvm::MemoryBuffer {
-  std::unique_ptr<llvm::MemoryBuffer> Underlying;
-
-public:
-  SubMemoryBuffer(std::unique_ptr<llvm::MemoryBuffer> Underlying,
-                  StringRef Range)
-      : Underlying(std::move(Underlying)) {
-    init(Range.begin(), Range.end(), /*RequiresNullTerminator=*/false);
-  }
-
-  StringRef getBufferIdentifier() const override {
-    return Underlying->getBufferIdentifier();
-  }
-
-  BufferKind getBufferKind() const override {
-    return Underlying->getBufferKind();
-  }
-};
-} // namespace
-
 /// Compile a module in a separate compiler instance.
 /// Returns true on success, false on failure.
 static bool compileModuleImpl(CompilerInstance &ImportingInstance,
@@ -1915,10 +1914,8 @@ static bool compileModuleImpl(CompilerInstance &ImportingInstance,
   // Readers use the module cache's view of the written PCM. Extracting the AST
   // file (which may be wrapped in an object file) isn't strictly necessary, but
   // it's more efficient to do so now rather than repeatedly in the readers.
-  const PCHContainerReader &Rdr = ImportingInstance.getPCHContainerReader();
-  StringRef ExtractedBuffer = Rdr.ExtractPCH(*Buffer);
   Buffer =
-      std::make_unique<SubMemoryBuffer>(std::move(Buffer), ExtractedBuffer);
+      ImportingInstance.getPCHContainerReader().ExtractPCH(std::move(Buffer));
   ImportingInstance.getModuleCache().getInMemoryModuleCache().addBuiltPCM(
       ModuleFileName, std::move(Buffer), Size, ModTime);
 
@@ -2173,7 +2170,7 @@ void CompilerInstance::createASTReader() {
   if (!FEOpts.ModuleLoadIgnoreCAS)
     TheASTReader->addListener(std::make_unique<CompileCacheASTReaderHelper>(
         getOrCreateObjectStore(), getOrCreateActionCache(), getModuleCache(),
-        getDiagnostics()));
+        getPCHContainerReader(), getDiagnostics()));
 }
 
 bool CompilerInstance::loadModuleFile(
@@ -2824,11 +2821,11 @@ void CompilerInstance::setExternalSemaSource(
   ExternalSemaSrc = std::move(ESS);
 }
 
-static bool addCachedModuleFileToInMemoryCache(StringRef Path,
-                                               cas::ObjectStore &CAS,
-                                               cas::ObjectRef Object,
-                                               ModuleCache &ModCache,
-                                               DiagnosticsEngine &Diags) {
+static bool
+addCachedModuleFileToInMemoryCache(StringRef Path, cas::ObjectStore &CAS,
+                                   cas::ObjectRef Object, ModuleCache &ModCache,
+                                   const PCHContainerReader &PCHContainerRdr,
+                                   DiagnosticsEngine &Diags) {
   // FIXME: We wait to materialize each module file before proceeding, which
   // introduces latency for a network CAS. Instead we should collect all the
   // module keys and materialize them concurrently using \c getProxyFuture, for
@@ -2849,7 +2846,8 @@ static bool addCachedModuleFileToInMemoryCache(StringRef Path,
     return false;
   }
 
-  auto Buf = OutputProxy->getMemoryBuffer();
+  // The in-memory module cache holds AST files extracted from their container.
+  auto Buf = PCHContainerRdr.ExtractPCH(OutputProxy->getMemoryBuffer());
   size_t BufSize = Buf->getBufferSize();
   time_t ModTime = 0;
   ModCache.getInMemoryModuleCache().addPCM(
@@ -2860,7 +2858,7 @@ static bool addCachedModuleFileToInMemoryCache(StringRef Path,
 static bool addCachedModuleFileToInMemoryCacheFromKey(
     StringRef Path, StringRef CacheKey, StringRef Provider,
     cas::ObjectStore &CAS, cas::ActionCache &Cache, ModuleCache &ModCache,
-    DiagnosticsEngine &Diags) {
+    const PCHContainerReader &PCHContainerRdr, DiagnosticsEngine &Diags) {
   auto ID = CAS.parseID(CacheKey);
   if (!ID) {
     Diags.Report(diag::err_cas_unloadable_module)
@@ -2918,14 +2916,13 @@ static bool addCachedModuleFileToInMemoryCacheFromKey(
   }
 
   return addCachedModuleFileToInMemoryCache(Path, CAS, Output->Object, ModCache,
-                                            Diags);
+                                            PCHContainerRdr, Diags);
 }
 
-static bool addCachedModuleFileToInMemoryCacheFromID(StringRef Filename,
-                                                     cas::ObjectStore &CAS,
-                                                     StringRef CASID,
-                                                     ModuleCache &ModCache,
-                                                     DiagnosticsEngine &Diags) {
+static bool addCachedModuleFileToInMemoryCacheFromID(
+    StringRef Filename, cas::ObjectStore &CAS, StringRef CASID,
+    ModuleCache &ModCache, const PCHContainerReader &PCHContainerRdr,
+    DiagnosticsEngine &Diags) {
   auto ID = CAS.parseID(CASID);
   if (!ID) {
     Diags.Report(diag::err_cas_unloadable_module)
@@ -2941,7 +2938,7 @@ static bool addCachedModuleFileToInMemoryCacheFromID(StringRef Filename,
   }
 
   return addCachedModuleFileToInMemoryCache(Filename, CAS, *ModuleRef, ModCache,
-                                            Diags);
+                                            PCHContainerRdr, Diags);
 }
 
 bool CompilerInstance::addCachedModuleFile(StringRef Path, StringRef CASID,
@@ -2949,11 +2946,12 @@ bool CompilerInstance::addCachedModuleFile(StringRef Path, StringRef CASID,
   if (IsKey)
     return addCachedModuleFileToInMemoryCacheFromKey(
         Path, CASID, Provider, getOrCreateObjectStore(),
-        getOrCreateActionCache(), getModuleCache(), getDiagnostics());
+        getOrCreateActionCache(), getModuleCache(), getPCHContainerReader(),
+        getDiagnostics());
 
   return addCachedModuleFileToInMemoryCacheFromID(
       Path, getOrCreateObjectStore(), CASID, getModuleCache(),
-      getDiagnostics());
+      getPCHContainerReader(), getDiagnostics());
 }
 
 bool CompileCacheASTReaderHelper::readModuleCacheKey(StringRef ModuleName,
@@ -2961,14 +2959,15 @@ bool CompileCacheASTReaderHelper::readModuleCacheKey(StringRef ModuleName,
                                                      StringRef CacheKey) {
   // FIXME: add name/path of the importing module?
   return addCachedModuleFileToInMemoryCacheFromKey(
-      Filename, CacheKey, "imported module", CAS, Cache, ModCache, Diags);
+      Filename, CacheKey, "imported module", CAS, Cache, ModCache,
+      PCHContainerRdr, Diags);
 }
 
 bool CompileCacheASTReaderHelper::readModuleCASID(StringRef ModuleName,
                                                   StringRef Filename,
                                                   StringRef CASID) {
-  return addCachedModuleFileToInMemoryCacheFromID(Filename, CAS, CASID,
-                                                  ModCache, Diags);
+  return addCachedModuleFileToInMemoryCacheFromID(
+      Filename, CAS, CASID, ModCache, PCHContainerRdr, Diags);
 }
 
 /// Verify that ID is in the CAS. Otherwise the module cache probably was

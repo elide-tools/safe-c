@@ -13,6 +13,7 @@
 #include "SwiftExpressionParser.h"
 
 #include "Plugins/ExpressionParser/Clang/InjectPointerSigningFixups.h"
+#include "Plugins/Language/Swift/SwiftExpressionOptions.h"
 
 #include "Plugins/Language/Swift/LogChannelSwift.h"
 #include "Plugins/TypeSystem/Swift/SwiftASTContext.h"
@@ -559,7 +560,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
                    SwiftASTContextForExpressions &swift_ast_context,
                    SwiftASTManipulator &manipulator,
                    lldb::DynamicValueType use_dynamic,
-                   lldb::BindGenericTypes bind_generic_types) {
+                   lldb::BindGenericTypes bind_generic_types, bool has_self) {
   // Alias builtin types, since we can't use them directly in source code.
   CompilerType builtin_ptr_t = swift_ast_context.GetBuiltinRawPointerType(
       swift_ast_context.GetManglingFlavor());
@@ -583,14 +584,11 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
   if (!self_var_sp)
     return llvm::Error::success();
 
-  // Don't inject a `self` without a value. In this case the outer
-  // layer is downgrading the expression method to a freestanding
-  // function.
-  if (lldb::ValueObjectSP valobj_sp =
-          stack_frame.GetValueObjectForFrameVariable(self_var_sp,
-                                                     lldb::eNoDynamicValues))
-    if (valobj_sp->GetError().Fail() && self_var_sp->IsArtificial())
-      return llvm::Error::success();
+  // A frame's self that was not registered as a variable is one the outer
+  // layer could not use, and the expression is evaluated as a freestanding
+  // function instead.
+  if (!has_self)
+    return llvm::Error::success();
 
   auto *swift_runtime =
       SwiftLanguageRuntime::Get(stack_frame.GetThread()->GetProcess());
@@ -697,8 +695,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
   if (swift::WeakStorageType *weak_storage_type =
           swift_self_type.get()->getAs<swift::WeakStorageType>()) {
     swift::Type referent_type = weak_storage_type->getReferentType();
-    swift::BoundGenericEnumType *optional_type =
-        referent_type->getAs<swift::BoundGenericEnumType>();
+    swift::EnumType *optional_type = referent_type->getAs<swift::EnumType>();
 
     if (!optional_type || optional_type->getGenericArgs().empty())
       return llvm::createStringError(
@@ -708,8 +705,7 @@ AddRequiredAliases(Block *block, lldb_private::StackFrame &stack_frame,
     swift::Type first_arg_type = optional_type->getGenericArgs()[0];
 
     // In Swift only class types can be weakly captured.
-    if (!first_arg_type->is<swift::ClassType>() &&
-        !first_arg_type->is<swift::BoundGenericClassType>())
+    if (!first_arg_type->is<swift::ClassType>())
       return llvm::createStringError(
           "Unable to add the aliases the expression needs because "
           "weakly captured type is not a class type.");
@@ -1464,7 +1460,7 @@ SwiftExpressionParser::ParseAndImport(
   if (repl || !playground) {
     code_manipulator = std::make_unique<SwiftASTManipulator>(
         m_swift_ast_ctx, *source_file, m_sc, repl,
-        m_options.GetSwiftBindGenericTypes());
+        SwiftExpressionOptions::GetBindGenericTypes(m_options));
 
     if (!playground) {
       code_manipulator->RewriteResult();
@@ -1486,9 +1482,15 @@ SwiftExpressionParser::ParseAndImport(
 
     if (!m_options.GetUseContextFreeSwiftPrintObject()) {
       if (local_context_is_swift) {
+        bool has_self =
+            llvm::any_of(m_local_variables,
+                         [](const SwiftASTManipulator::VariableInfo &variable) {
+                           return variable.IsSelf();
+                         });
         llvm::Error error = AddRequiredAliases(
             m_sc.block, *stack_frame_sp, m_swift_ast_ctx, *code_manipulator,
-            m_options.GetUseDynamic(), m_options.GetSwiftBindGenericTypes());
+            m_options.GetUseDynamic(),
+            SwiftExpressionOptions::GetBindGenericTypes(m_options), has_self);
         if (error)
           return error;
       }
@@ -1781,7 +1783,7 @@ SwiftExpressionParser::Parse(DiagnosticManager &diagnostic_manager,
   // The result in case parsing the expression fails. If the option is auto
   // expression evaluation should retry by binding the generic types.
   auto parse_result_failure =
-      m_options.GetSwiftBindGenericTypes() == lldb::eBindAuto
+      SwiftExpressionOptions::GetBindGenericTypes(m_options) == lldb::eBindAuto
           ? ParseResult::retry_bind_generic_params
           : ParseResult::unrecoverable_error;
   // Helper function to diagnose errors in m_swift_scratch_context.
@@ -2211,7 +2213,7 @@ SwiftExpressionParser::Parse(DiagnosticManager &diagnostic_manager,
 
   if (ThreadSafeASTContext ast_ctx = m_swift_ast_ctx.GetASTContext()) {
     if (!SwiftASTManipulator::ShouldBindGenericTypes(
-            m_options.GetSwiftBindGenericTypes()) &&
+            SwiftExpressionOptions::GetBindGenericTypes(m_options)) &&
         !RedirectCallFromSinkToTrampolineFunction(
             *m_module.get(), *parsed_expr->code_manipulator.get(), **ast_ctx)) {
       diagnostic_manager.Printf(
@@ -2373,22 +2375,6 @@ Status SwiftExpressionParser::DoPrepareForExecution(
   m_execution_unit_sp->SetIsEmbeddedSwift(
       m_swift_ast_ctx.GetASTContext()->LangOpts.hasFeature(
           swift::Feature::Embedded));
-
-  // Make a pass over the IR to change any pointer-authentication relocations
-  // to regular relocations and add a static initializer function to the module
-  llvm::Module &module = *m_execution_unit_sp->GetModule();
-  if (auto Err = InjectPointerSigningFixupCode(module, execution_policy))
-    return Status::FromError(std::move(Err));
-
-  std::string msg;
-  llvm::raw_string_ostream os(msg);
-  if (llvm::verifyModule(module, &os)) {
-    LLDB_LOG(
-        log,
-        "Invalid IR after SwiftExpressionParser::DoPrepareForExecution: {0}",
-        msg);
-    return Status::FromErrorString("The expression could not be compiled");
-  }
 
   // Make a pass over the IR to change any pointer-authentication relocations
   // to regular relocations and add a static initializer function to the module

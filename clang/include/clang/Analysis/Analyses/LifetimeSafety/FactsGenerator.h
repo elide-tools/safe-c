@@ -110,6 +110,7 @@ private:
   void handleAssignment(const Expr *TargetExpr, const Expr *LHSExpr,
                         const Expr *RHSExpr);
 
+
   void handlePointerArithmetic(const BinaryOperator *BO);
 
   bool handlePlacementNew(const CXXNewExpr *NE, OriginList *NewList);
@@ -268,6 +269,10 @@ private:
   // materialized as, whose origins receive those borrows.
   llvm::DenseMap<const CXXBindTemporaryExpr *, const MaterializeTemporaryExpr *>
       ChangedTemporaries;
+  // The origin lists of the fields of a class and its bases, for
+  // handleImplicitObjectFieldUses.
+  llvm::DenseMap<const CXXRecordDecl *, llvm::SmallVector<OriginList *>>
+      ImplicitObjectFieldLists;
   const CFGBlock *CurrentBlock;
   bool IsCMode = false;
 };

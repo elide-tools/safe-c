@@ -890,10 +890,6 @@ SwiftASTContext::GetCachedEnumInfo(opaque_compiler_type_t type) {
   if (auto *enum_type = swift_can_type->getAs<swift::EnumType>()) {
     enum_info_sp.reset(GetEnumInfoFromEnumDecl(this, swift_can_type,
                                                enum_type->getDecl()));
-  } else if (auto *bound_enum_type =
-                 swift_can_type->getAs<swift::BoundGenericEnumType>()) {
-    enum_info_sp.reset(GetEnumInfoFromEnumDecl(this, swift_can_type,
-                                               bound_enum_type->getDecl()));
   }
 
   if (enum_info_sp.get())
@@ -1179,7 +1175,10 @@ SwiftASTContext::~SwiftASTContext() {
                    m_clangimporter->getImportedHeaderModule();
           });
         }
-      } else if (!name.ends_with("Shims")) {
+      } else if (!name.ends_with("Shims") &&
+                 // SwiftPlatform is the runtime's platform abstraction
+                 // layer, which the Embedded stdlib modules import.
+                 name != "SwiftPlatform") {
         // With the ClangImporter enabled, DWARFImporter only stands in for
         // Swift modules that failed to load.
         clang_module |=
@@ -1485,9 +1484,9 @@ static bool DeserializeAllCompilerFlags(
       StringRef moduleData = buf.substr(0, info.bytes);
 
       auto remap = [&](const std::string &path) {
-        ConstString remapped;
-        if (path_map.RemapPath(ConstString(path), remapped))
-          return remapped.GetStringRef().str();
+        std::string remapped;
+        if (path_map.RemapPath(path, remapped))
+          return remapped;
         return path;
       };
 
@@ -2269,7 +2268,8 @@ void SwiftASTContext::ApplyDiagnosticOptions() {
 
   if (!opts.LocalizationCode.empty() && !opts.LocalizationPath.empty())
     GetDiagnosticEngine().setLocalization(opts.LocalizationCode,
-                                          opts.LocalizationPath);
+                                          opts.LocalizationPath,
+                                          *GetSourceManager().getFileSystem());
 }
 
 void SwiftASTContext::RemapClangImporterOptions(
@@ -2278,11 +2278,11 @@ void SwiftASTContext::RemapClangImporterOptions(
     return;
 
   auto &options = GetClangImporterOptions();
-  ConstString remapped;
-  if (path_map.RemapPath(ConstString(options.BridgingHeader), remapped)) {
+  std::string remapped;
+  if (path_map.RemapPath(options.BridgingHeader, remapped)) {
     LOG_PRINTF(GetLog(LLDBLog::Types), "remapped %s -> %s",
-               options.BridgingHeader.c_str(), remapped.GetCString());
-    options.BridgingHeader = remapped.GetCString();
+               options.BridgingHeader.c_str(), remapped.c_str());
+    options.BridgingHeader = remapped;
   }
 
   // Previous argument was the dash-option of an option pair.
@@ -2305,11 +2305,10 @@ void SwiftASTContext::RemapClangImporterOptions(
       continue;
     }
 
-    if (path_map.RemapPath(ConstString(arg), remapped)) {
+    if (path_map.RemapPath(arg, remapped)) {
       LOG_PRINTF(GetLog(LLDBLog::Types), "remapped %s -> %s%s",
-                 arg.str().c_str(), prefix.str().c_str(),
-                 remapped.GetCString());
-      arg_string = prefix.str() + remapped.GetCString();
+                 arg.str().c_str(), prefix.str().c_str(), remapped.c_str());
+      arg_string = prefix.str() + remapped;
     }
   }
 }
@@ -3992,6 +3991,11 @@ ThreadSafeASTContext SwiftASTContext::GetASTContext() {
   if (m_ast_context_up.get())
     return {m_ast_context_up.get(), m_ast_context_mutex};
 
+  // Match the compiler, which doesn't search for cross-import overlays in an
+  // explicit module build.
+  if (m_has_explicit_modules)
+    GetSearchPathOptions().DisableCrossImportOverlaySearch = true;
+
   m_ast_context_up.reset(swift::ASTContext::get(
       GetLanguageOptions(), GetTypeCheckerOptions(), GetSILOptions(),
       GetSearchPathOptions(), GetClangImporterOptions(),
@@ -4141,10 +4145,6 @@ ThreadSafeASTContext SwiftASTContext::GetASTContext() {
   if (!m_ast_context_up->SearchPathOpts.getSDKPath().empty() ||
       TargetHasNoSDK()) {
     auto importer_diags = getScopedDiagnosticConsumer();
-    // Since swift::ClangImporter::create() may kick off the import of
-    // the bridging header, we need to switch to explicit mode if
-    // applicable.
-    DisableImplicitImportsRAII(*this);
     clang_importer_up = swift::ClangImporter::create(
         *m_ast_context_up, &GetCompilerInvocation().getIRGenOptions(), "", "",
         m_dependency_tracker.get(), m_dwarfimporter_delegate_up.get());
@@ -5101,8 +5101,10 @@ CompilerType SwiftASTContext::GetAsClangType(ConstString mangled_name) {
       llvm::dyn_cast_or_null<TypeSystemClang>(type_system_or_err->get());
   if (!clang_ctx)
     return {};
-  DWARFASTParserClang *clang_ast_parser =
-      static_cast<DWARFASTParserClang *>(clang_ctx->GetDWARFParser());
+  auto *clang_ast_parser = llvm::dyn_cast_or_null<DWARFASTParserClang>(
+      plugin::dwarf::DWARFASTParser::GetParser(*clang_ctx));
+  if (!clang_ast_parser)
+    return {};
 
   SymbolContext sc;
   m_module->CalculateSymbolContext(&sc);
@@ -6146,8 +6148,7 @@ bool SwiftASTContext::IsArrayType(opaque_compiler_type_t type,
   VALID_OR_RETURN_CHECK_TYPE(type, false, false);
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
-  swift::BoundGenericStructType *struct_type =
-      swift_can_type->getAs<swift::BoundGenericStructType>();
+  swift::StructType *struct_type = swift_can_type->getAs<swift::StructType>();
   if (struct_type) {
     swift::StructDecl *struct_decl = struct_type->getDecl();
     llvm::StringRef name = struct_decl->getName().get();
@@ -6304,9 +6305,7 @@ bool SwiftASTContext::IsPossibleDynamicType(opaque_compiler_type_t type,
       can_type->isAnyExistentialType())
     return true;
 
-  if (!IsImportedType(type) &&
-      (swift::isa<swift::EnumType>(can_type) ||
-       swift::isa<swift::BoundGenericEnumType>(can_type)))
+  if (!IsImportedType(type) && swift::isa<swift::EnumType>(can_type))
     return true;
 
   // Dynamic Self types are resolved inside DoArchetypeBindingForType(),
@@ -6326,7 +6325,7 @@ bool SwiftASTContext::IsPossibleDynamicType(opaque_compiler_type_t type,
     return true;
 
   if (auto *bound_type =
-          llvm::dyn_cast<swift::BoundGenericType>(can_type.getPointer())) {
+          llvm::dyn_cast<swift::NominalType>(can_type.getPointer())) {
     for (auto generic_arg : bound_type->getGenericArgs()) {
       if (IsPossibleDynamicType(generic_arg.getPointer(), dynamic_pointee_type,
                                 check_cplusplus, check_objc))
@@ -6659,8 +6658,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
     swift_flags |= ToCompilerType(swift_can_type->getReferenceStorageReferent())
                        .GetTypeInfo(pointee_or_element_clang_type);
     break;
-  case swift::TypeKind::BoundGenericEnum:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Enum: {
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
     if (cached_enum_info)
@@ -6669,8 +6666,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
       swift_flags |= eTypeIsEnumeration;
   } break;
 
-  case swift::TypeKind::BoundGenericStruct:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Struct:
     if (auto *ndecl = swift_can_type.getAnyNominal()) {
       if (llvm::dyn_cast_or_null<clang::EnumDecl>(ndecl->getClangDecl())) {
@@ -6694,8 +6689,6 @@ SwiftASTContext::GetTypeInfo(opaque_compiler_type_t type,
     swift_flags |= eTypeHasChildren | eTypeIsStructUnion;
     break;
 
-  case swift::TypeKind::BoundGenericClass:
-    LLVM_FALLTHROUGH;
   case swift::TypeKind::Class:
     swift_flags |= eTypeHasChildren | eTypeIsClass | eTypeHasValue |
                    eTypeInstanceIsPointer;
@@ -6806,13 +6799,10 @@ lldb::TypeClass SwiftASTContext::GetTypeClass(opaque_compiler_type_t type) {
     return ToCompilerType(swift_can_type->getReferenceStorageReferent())
         .GetTypeClass();
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
     return lldb::eTypeClassUnion;
   case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct:
     return lldb::eTypeClassStruct;
   case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
     return lldb::eTypeClassClass;
   case swift::TypeKind::GenericTypeParam:
   case swift::TypeKind::DependentMember:
@@ -6872,8 +6862,8 @@ SwiftASTContext::GetArrayElementType(opaque_compiler_type_t type,
   // ContiguousArray<T>
   // Slice<T>
   // Treat them as arrays for convenience sake.
-  swift::BoundGenericStructType *boundGenericStructType(
-      swift_type->getAs<swift::BoundGenericStructType>());
+  swift::StructType *boundGenericStructType(
+      swift_type->getAs<swift::StructType>());
   if (boundGenericStructType) {
     auto args = boundGenericStructType->getGenericArgs();
     swift::StructDecl *decl = boundGenericStructType->getDecl();
@@ -7074,9 +7064,9 @@ CompilerType SwiftASTContext::GetUnboundType(opaque_compiler_type_t type) {
   VALID_OR_RETURN_CHECK_TYPE(type, CompilerType(), CompilerType());
 
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
-  swift::BoundGenericType *bound_generic_type =
-      swift_can_type->getAs<swift::BoundGenericType>();
-  if (bound_generic_type) {
+  swift::NominalType *bound_generic_type =
+      swift_can_type->getAs<swift::NominalType>();
+  if (bound_generic_type && bound_generic_type->hasGenericArgs()) {
     swift::NominalTypeDecl *nominal_type_decl = bound_generic_type->getDecl();
     if (nominal_type_decl)
       return ToCompilerType({nominal_type_decl->getDeclaredType()});
@@ -7318,7 +7308,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
   case swift::TypeKind::BuiltinUnsafeValueBuffer:
   case swift::TypeKind::BuiltinBridgeObject:
   case swift::TypeKind::Class: // Classes are pointers in swift...
-  case swift::TypeKind::BoundGenericClass:
   case swift::TypeKind::GenericTypeParam:
   case swift::TypeKind::DependentMember:
   case swift::TypeKind::Integer:
@@ -7346,7 +7335,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
     return lldb::eEncodingUint;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
     break;
 
   case swift::TypeKind::Struct:
@@ -7357,7 +7345,6 @@ lldb::Encoding SwiftASTContext::GetEncoding(opaque_compiler_type_t type) {
   case swift::TypeKind::LValue:
     return lldb::eEncodingUint;
   case swift::TypeKind::UnboundGeneric:
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::DynamicSelf:
     break;
 
@@ -7444,18 +7431,15 @@ SwiftASTContext::GetNumChildren(opaque_compiler_type_t type,
         .GetNumChildren(omit_empty_base_classes, exe_ctx);
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     return 0;
 
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinFixedArray:
   case swift::TypeKind::Struct:
   case swift::TypeKind::Tuple:
     return GetNumFields(type);
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
+  case swift::TypeKind::Class: {
     auto class_decl = swift_can_type->getClassDecl();
     return (class_decl->hasSuperclass() ? 1 : 0) + GetNumFields(type);
   }
@@ -7581,7 +7565,6 @@ uint32_t SwiftASTContext::GetNumFields(opaque_compiler_type_t type,
     break;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     return 0;
 
@@ -7593,9 +7576,7 @@ uint32_t SwiftASTContext::GetNumFields(opaque_compiler_type_t type,
         .value_or(0);
 
   case swift::TypeKind::Struct:
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Class: {
     auto nominal = swift_can_type->getAnyNominal();
     // Imported unions don't have stored properties.
     if (auto *ntd =
@@ -7816,7 +7797,6 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     break;
 
   case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum:
   case swift::TypeKind::BuiltinBorrow:
     break;
 
@@ -7846,8 +7826,7 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     return ToCompilerType(fixed_array->getElementType());
   }
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
+  case swift::TypeKind::Class: {
     auto class_decl = swift_can_type->getClassDecl();
     if (class_decl->hasSuperclass()) {
       if (idx == 0) {
@@ -7876,8 +7855,7 @@ CompilerType SwiftASTContext::GetFieldAtIndex(opaque_compiler_type_t type,
     LLVM_FALLTHROUGH;
   }
 
-  case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Struct: {
     auto nominal = swift_can_type->getAnyNominal();
     auto stored_properties = GetStoredProperties(nominal);
     if (idx >= stored_properties.size())
@@ -7972,9 +7950,6 @@ uint32_t SwiftASTContext::GetNumPointeeChildren(opaque_compiler_type_t type) {
 
   const swift::TypeKind type_kind = swift_can_type->getKind();
   switch (type_kind) {
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericEnum:
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinDefaultActorStorage:
   case swift::TypeKind::BuiltinExecutor:
   case swift::TypeKind::BuiltinFixedArray:
@@ -8110,15 +8085,17 @@ GetInstanceVariableOffset(ValueObject *valobj, ExecutionContext *exe_ctx,
                                             ivar_name, ivar_type);
 }
 
-llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
+llvm::Expected<ChildTypeInfo> SwiftASTContext::GetChildAtIndex(
     opaque_compiler_type_t type, ExecutionContext *exe_ctx, size_t idx,
     bool transparent_pointers, bool omit_empty_base_classes,
-    bool ignore_array_bounds, std::string &child_name,
-    uint32_t &child_byte_size, int32_t &child_byte_offset,
-    uint32_t &child_bitfield_bit_size, uint32_t &child_bitfield_bit_offset,
-    bool &child_is_base_class, bool &child_is_deref_of_parent,
-    ValueObject *valobj, uint64_t &language_flags) {
-  VALID_OR_RETURN_CHECK_TYPE(type, CompilerType(), CompilerType());
+    bool ignore_array_bounds, ValueObject *valobj) {
+  VALID_OR_RETURN_CHECK_TYPE(type, ChildTypeInfo(), ChildTypeInfo());
+
+  ChildTypeInfo child;
+  auto with_type = [&child](CompilerType child_type) {
+    child.type = child_type;
+    return std::move(child);
+  };
 
   auto get_type_size = [&exe_ctx](CompilerType type) {
     auto *exe_scope =
@@ -8126,7 +8103,6 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     return type.GetByteSize(exe_scope);
   };
 
-  language_flags = 0;
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
   ThreadSafeASTContext ast_ctx = GetASTContext();
   assert(&swift_can_type->getASTContext() == *ast_ctx);
@@ -8193,27 +8169,19 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
   case swift::TypeKind::UnownedStorage:
   case swift::TypeKind::WeakStorage:
     return ToCompilerType(swift_can_type->getReferenceStorageReferent())
-        .GetChildCompilerTypeAtIndex(
-            exe_ctx, idx, transparent_pointers, omit_empty_base_classes,
-            ignore_array_bounds, child_name, child_byte_size, child_byte_offset,
-            child_bitfield_bit_size, child_bitfield_bit_offset,
-            child_is_base_class, child_is_deref_of_parent, valobj,
-            language_flags);
+        .GetChildAtIndex(exe_ctx, idx, transparent_pointers,
+                         omit_empty_base_classes, ignore_array_bounds, valobj);
 
-  case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum: {
+  case swift::TypeKind::Enum: {
     ExecutionContextScope *exe_scope = nullptr;
     if (exe_ctx)
       exe_scope = exe_ctx->GetBestExecutionContextScope();
     if (exe_scope)
       if (auto *runtime =
               SwiftLanguageRuntime::Get(exe_scope->CalculateProcess()))
-        return runtime->GetChildCompilerTypeAtIndex(
+        return runtime->GetChildAtIndex(
             {weak_from_this(), type}, idx, transparent_pointers,
-            omit_empty_base_classes, ignore_array_bounds, child_name,
-            child_byte_size, child_byte_offset, child_bitfield_bit_size,
-            child_bitfield_bit_offset, child_is_base_class,
-            child_is_deref_of_parent, valobj, language_flags);
+            omit_empty_base_classes, ignore_array_bounds, valobj);
     return llvm::createStringError("cannot project enum type without process");
 
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
@@ -8221,24 +8189,20 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         idx < cached_enum_info->GetNumElementsWithPayload()) {
       const SwiftEnumDescriptor::ElementInfo *element_info =
           cached_enum_info->GetElementWithPayloadAtIndex(idx);
-      child_name.assign(element_info->name.GetCString());
+      child.name.assign(element_info->name.GetCString());
       auto size_or_err = get_type_size(element_info->payload_type);
       if (!size_or_err)
         return llvm::joinErrors(
             llvm::createStringError("could not get size for enum element " +
                                     llvm::Twine(idx)),
             size_or_err.takeError());
-      child_byte_size = *size_or_err;
-      child_byte_offset = 0;
-      child_bitfield_bit_size = 0;
-      child_bitfield_bit_offset = 0;
-      child_is_base_class = false;
-      child_is_deref_of_parent = false;
+      child.byte_size = *size_or_err;
       if (element_info->is_indirect) {
-        language_flags |= LanguageFlags::eIsIndirectEnumCase;
-        return ToCompilerType(ast_ctx->TheRawPointerType.getPointer());
+        child.language_flags |= LanguageFlags::eIsIndirectEnumCase;
+        return with_type(
+            ToCompilerType(ast_ctx->TheRawPointerType.getPointer()));
       } else
-        return element_info->payload_type;
+        return with_type(element_info->payload_type);
     }
   } break;
 
@@ -8247,36 +8211,32 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     if (idx >= tuple_type->getNumElements())
       break;
 
-    const auto &child = tuple_type->getElement(idx);
+    const auto &element = tuple_type->getElement(idx);
 
     // Format the integer.
     llvm::SmallString<16> printed_idx;
     llvm::raw_svector_ostream(printed_idx) << idx;
-    child_name = GetTupleElementName(tuple_type, idx, printed_idx);
+    child.name = GetTupleElementName(tuple_type, idx, printed_idx);
 
-    CompilerType child_type = ToCompilerType(child.getType().getPointer());
+    CompilerType child_type = ToCompilerType(element.getType().getPointer());
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
           llvm::createStringError("could not get size for tuple element " +
-                                  child_name),
+                                  child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     std::optional<uint64_t> offset = GetInstanceVariableOffset(
         valobj, exe_ctx, compiler_type, printed_idx.c_str(), child_type);
     if (!offset)
       return llvm::createStringError("could not get offset for tuple element " +
-                                     child_name);
+                                     child.name);
 
-    child_byte_offset = *offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
+    child.byte_offset = *offset;
 
-    return child_type;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::BuiltinFixedArray: {
@@ -8289,33 +8249,28 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
       break;
 
     CompilerType child_type = ToCompilerType(fixed_array->getElementType());
-    llvm::raw_string_ostream(child_name) << idx;
+    llvm::raw_string_ostream(child.name) << idx;
 
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
           llvm::createStringError("could not get size of fixes array element " +
-                                  child_name),
+                                  child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     // FIXME: This is *not* generally correct, but there is no
     // reflection metadata yet.
-    uint64_t offset = idx * child_byte_size;
+    uint64_t offset = idx * child.byte_size;
 
     // FIXME: Are there sub-byte strides?
-    child_byte_offset = offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
+    child.byte_offset = offset;
 
-    return child_type;
+    return with_type(child_type);
   }
 
-  case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass: {
+  case swift::TypeKind::Class: {
     auto class_decl = swift_can_type->getClassDecl();
     // Child 0 is the superclass, if there is one.
     if (class_decl->hasSuperclass()) {
@@ -8324,21 +8279,16 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         CompilerType superclass_type =
             ToCompilerType(superclass_swift_type.getPointer());
 
-        child_name = GetSuperclassName(superclass_type);
+        child.name = GetSuperclassName(superclass_type);
         auto size_or_err = get_type_size(superclass_type);
         if (!size_or_err)
           return llvm::joinErrors(
               llvm::createStringError("could not get size of super class"),
               size_or_err.takeError());
-        child_byte_size = *size_or_err;
-        child_is_base_class = true;
-        child_is_deref_of_parent = false;
+        child.byte_size = *size_or_err;
+        child.is_base_class = true;
 
-        child_byte_offset = 0;
-        child_bitfield_bit_size = 0;
-        child_bitfield_bit_offset = 0;
-
-        return superclass_type;
+        return with_type(superclass_type);
       }
 
       // Adjust the index to refer into the stored properties.
@@ -8347,8 +8297,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     LLVM_FALLTHROUGH;
   }
 
-  case swift::TypeKind::Struct:
-  case swift::TypeKind::BoundGenericStruct: {
+  case swift::TypeKind::Struct: {
     auto nominal = swift_can_type->getAnyNominal();
 
     // Imported unions don't have stored properties, iterate over the
@@ -8368,23 +8317,18 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
 
             CompilerType child_type =
                 ToCompilerType(VD->getTypeInContext().getPointer());
-            child_name = VD->getNameStr().str();
+            child.name = VD->getNameStr().str();
             auto size_or_err = get_type_size(child_type);
             if (!size_or_err)
               return llvm::joinErrors(
                   llvm::createStringError("could not get size of field " +
-                                          child_name),
+                                          child.name),
                   size_or_err.takeError());
-            child_byte_size = *size_or_err;
-            child_is_base_class = false;
-            child_is_deref_of_parent = false;
-            child_byte_offset = 0;
-            child_bitfield_bit_size = 0;
-            child_bitfield_bit_offset = 0;
-            return child_type;
+            child.byte_size = *size_or_err;
+            return with_type(child_type);
           }
           return llvm::createStringError("could not get size of field " +
-                                         child_name);
+                                         child.name);
         }
 
     auto stored_properties = GetStoredProperties(nominal);
@@ -8397,27 +8341,22 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
         property);
 
     CompilerType child_type = ToCompilerType(child_swift_type.getPointer());
-    child_name = property->getBaseName().userFacingName().str();
+    child.name = property->getBaseName().userFacingName().str();
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
       return llvm::joinErrors(
-          llvm::createStringError("could not get size of field " +
-                                  child_name),
+          llvm::createStringError("could not get size of field " + child.name),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
 
     CompilerType compiler_type = ToCompilerType(GetSwiftType(type));
     std::optional<uint64_t> offset = GetInstanceVariableOffset(
-        valobj, exe_ctx, compiler_type, child_name.c_str(), child_type);
+        valobj, exe_ctx, compiler_type, child.name.c_str(), child_type);
     if (!offset)
       return llvm::createStringError("could not get offset of field " +
-                                     child_name);
-    child_byte_offset = *offset;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
-    return child_type;
+                                     child.name);
+    child.byte_offset = *offset;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::Protocol:
@@ -8435,7 +8374,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     if (!GetASTContext())
       return llvm::createStringError("no ast context");
 
-    std::tie(child_type, child_name) = GetExistentialTypeChild(
+    std::tie(child_type, child.name) = GetExistentialTypeChild(
         *this, **ast_ctx, compiler_type, protocol_info, idx);
     auto size_or_err = get_type_size(child_type);
     if (!size_or_err)
@@ -8443,14 +8382,10 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
           llvm::createStringError("could not get size of field " +
                                   llvm::Twine(idx)),
           size_or_err.takeError());
-    child_byte_size = *size_or_err;
-    child_byte_offset = idx * child_byte_size;
-    child_bitfield_bit_size = 0;
-    child_bitfield_bit_offset = 0;
-    child_is_base_class = false;
-    child_is_deref_of_parent = false;
+    child.byte_size = *size_or_err;
+    child.byte_offset = idx * child.byte_size;
 
-    return child_type;
+    return with_type(child_type);
   }
 
   case swift::TypeKind::LValue:
@@ -8461,8 +8396,8 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
       Flags pointee_clang_type_flags(pointee_clang_type.GetTypeInfo());
       const char *parent_name = valobj ? valobj->GetName().GetCString() : NULL;
       if (parent_name) {
-        child_name.assign(1, '&');
-        child_name += parent_name;
+        child.name.assign(1, '&');
+        child.name += parent_name;
       }
 
       // We have a pointer to a simple type
@@ -8472,9 +8407,8 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
           return llvm::joinErrors(
               llvm::createStringError("could not get size of lvalue"),
               size_or_err.takeError());
-        child_byte_size = *size_or_err;
-        child_byte_offset = 0;
-        return pointee_clang_type;
+        child.byte_size = *size_or_err;
+        return with_type(pointee_clang_type);
       }
     }
     break;
@@ -8487,7 +8421,7 @@ llvm::Expected<CompilerType> SwiftASTContext::GetChildCompilerTypeAtIndex(
     assert(false && "Not a canonical type");
     break;
   }
-  return CompilerType();
+  return child;
 }
 
 // Look for a child member (doesn't include base classes, but it does
@@ -8600,8 +8534,7 @@ size_t SwiftASTContext::GetIndexOfChildMemberWithName(
     case swift::TypeKind::DependentMember:
       break;
 
-    case swift::TypeKind::Enum:
-    case swift::TypeKind::BoundGenericEnum: {
+    case swift::TypeKind::Enum: {
       return 0;
       SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
       if (cached_enum_info) {
@@ -8660,9 +8593,7 @@ size_t SwiftASTContext::GetIndexOfChildMemberWithName(
     }
 
     case swift::TypeKind::Struct:
-    case swift::TypeKind::Class:
-    case swift::TypeKind::BoundGenericClass:
-    case swift::TypeKind::BoundGenericStruct: {
+    case swift::TypeKind::Class: {
       auto nominal = swift_can_type->getAnyNominal();
       auto stored_properties = GetStoredProperties(nominal);
       auto class_decl = llvm::dyn_cast<swift::ClassDecl>(nominal);
@@ -8763,12 +8694,12 @@ size_t SwiftASTContext::GetNumTemplateArguments(opaque_compiler_type_t type,
         nominal_type_decl->getGenericParams();
     return generic_param_list->getParams().size();
   } break;
-  case swift::TypeKind::BoundGenericClass:
-  case swift::TypeKind::BoundGenericStruct:
-  case swift::TypeKind::BoundGenericEnum: {
-    swift::BoundGenericType *bound_generic_type =
-        swift_can_type->castTo<swift::BoundGenericType>();
-    return bound_generic_type->getGenericArgs().size();
+  case swift::TypeKind::Class:
+  case swift::TypeKind::Struct:
+  case swift::TypeKind::Enum: {
+    swift::NominalType *nominal_type =
+        swift_can_type->castTo<swift::NominalType>();
+    return nominal_type->getGenericArgs().size();
   }
   default:
     break;
@@ -8834,7 +8765,7 @@ SwiftASTContext::GetGenericArgumentKind(opaque_compiler_type_t type,
   if (swift_can_type->getAs<swift::UnboundGenericType>())
     return eUnboundGenericKindType;
   if (auto *bound_generic_type =
-          swift_can_type->getAs<swift::BoundGenericType>())
+          swift_can_type->getAs<swift::NominalType>())
     if (idx < bound_generic_type->getGenericArgs().size())
       return eBoundGenericKindType;
 
@@ -8848,7 +8779,7 @@ CompilerType SwiftASTContext::GetBoundGenericType(opaque_compiler_type_t type,
   swift::CanType swift_can_type(GetCanonicalSwiftType(type));
   assert(&swift_can_type->getASTContext() == *GetASTContext());
   if (auto *bound_generic_type =
-          swift_can_type->getAs<swift::BoundGenericType>())
+          swift_can_type->getAs<swift::NominalType>())
     if (idx < bound_generic_type->getGenericArgs().size())
       return ToCompilerType(
           {bound_generic_type->getGenericArgs()[idx].getPointer()});
@@ -8964,7 +8895,6 @@ bool SwiftASTContext::DumpTypeValue(
 
   const swift::TypeKind type_kind = swift_can_type->getKind();
   switch (type_kind) {
-  case swift::TypeKind::BoundGenericStruct:
   case swift::TypeKind::BuiltinBorrow:
   case swift::TypeKind::BuiltinDefaultActorStorage:
   case swift::TypeKind::BuiltinExecutor:
@@ -9009,7 +8939,6 @@ bool SwiftASTContext::DumpTypeValue(
     break;
 
   case swift::TypeKind::Class:
-  case swift::TypeKind::BoundGenericClass:
     // If we have a class that is in a variable then it is a pointer,
     // else if it is a base class, it has no value.
     if (is_base_class)
@@ -9103,8 +9032,7 @@ bool SwiftASTContext::DumpTypeValue(
         .DumpTypeValue(&s, format, data, byte_offset, byte_size,
                        bitfield_bit_size, bitfield_bit_offset, exe_scope,
                        is_base_class);
-  case swift::TypeKind::Enum:
-  case swift::TypeKind::BoundGenericEnum: {
+  case swift::TypeKind::Enum: {
     SwiftEnumDescriptor *cached_enum_info = GetCachedEnumInfo(type);
     if (cached_enum_info) {
       auto enum_elem_info = cached_enum_info->GetElementFromData(data, true);
@@ -9419,15 +9347,6 @@ void SwiftASTContext::DumpTypeDescription(opaque_compiler_type_t type,
       if (buffer.empty() == false)
         s->Printf("%s\n", buffer.c_str());
     } break;
-    case swift::TypeKind::BoundGenericClass:
-    case swift::TypeKind::BoundGenericEnum:
-    case swift::TypeKind::BoundGenericStruct: {
-      swift::BoundGenericType *bound_generic_type =
-          swift_can_type->castTo<swift::BoundGenericType>();
-      swift::NominalTypeDecl *nominal_type_decl = bound_generic_type->getDecl();
-      PrintSwiftNominalType(nominal_type_decl, s, print_help_if_available,
-                            print_extensions_if_available);
-    } break;
     case swift::TypeKind::BuiltinInteger: {
       swift::BuiltinIntegerType *builtin_integer_type =
           swift_can_type->castTo<swift::BuiltinIntegerType>();
@@ -9487,12 +9406,6 @@ void SwiftASTContext::DumpTypeDescription(opaque_compiler_type_t type,
 
   if (s->GetWrittenBytes() == initial_written_bytes)
     s->Printf("<could not resolve type>");
-}
-
-plugin::dwarf::DWARFASTParser *SwiftASTContext::GetDWARFParser() {
-  if (auto ts = GetTypeSystemSwiftTypeRef())
-    return ts->GetDWARFParser();
-  return nullptr;
 }
 
 lldb::TargetWP SwiftASTContext::GetTargetWP() const {
