@@ -5,7 +5,9 @@
 
 # Safe C and Safe C++
 
-A Clang that refuses memory-unsafe C and C++ at compile time. The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
+A static analyzer that checks C and C++ for memory safety at compile time. Run it next to the compiler you use today, or compile with it. Built on ISO C, ISO C++ and Clang.
+
+The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
 
 **Status:** alpha, ready for testing. [Try it in the browser](https://safe-c-project.github.io/).
 
