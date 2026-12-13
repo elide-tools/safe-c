@@ -417,12 +417,22 @@ Sanitizers find a bug only on the paths your tests run, and they slow the progra
 every path at compile time, before the program runs. They work well together: keep running ASan and TSan on code
 that is not yet under `-fsafe-c` or `-fsafe-cxx`, and inside `__unsafe` blocks.
 
-### Does this add anything over clang-tidy or static analyzers?
-clang-tidy, the Clang static analyzer, Coverity and SonarQube look for patterns that are often bugs. They are good at
-it, but they don't promise to find all of them, so code they pass can still have a use after free. Safe C works the
-other way around: it only accepts code it can prove safe and refuses everything else. A file that compiles under
-`-fsafe-c` or `-fsafe-cxx` doesn't have these bugs outside its `__unsafe` blocks. Keep running your analyzers on
-the code that isn't converted yet.
+### Does this add anything over clang-tidy or the Clang static analyzer?
+Yes. clang-tidy and the Clang static analyzer find patterns that are often bugs. The static analyzer follows each path
+separately and inlines calls, so its cost can grow as O(2^n). It stops after a budget, and whatever it didn't reach is
+silently skipped. Safe C checks each function on its own against the signatures of what it calls, and merges paths
+where they meet (30 `if`s in a row: about 60 steps instead of 2^30, about a billion paths). It also has ownership,
+lifetime and bounds annotations the analyzers don't. Anything it can't prove safe stays an error instead of being
+silently skipped, so a file that compiles under `-fsafe-c` or `-fsafe-cxx` doesn't have these bugs outside its
+`__unsafe` blocks.
+
+### What about model checkers like CBMC and ESBMC?
+Bounded model checkers unroll loops up to a fixed bound and hand the whole program to a SAT or SMT solver. Up to that
+bound they are exact, and they can check more than memory safety (your own assertions, overflow). Past the bound they
+say nothing, and the cost grows quickly with program size and bound, so they're used on small, critical code. Safe C
+checks one function at a time with no bound, so it scales to large codebases, but only for code written in its subset.
+They work well together: Safe C for the whole codebase, a model checker for the parts where you need more than memory
+safety.
 
 ### How is this different from Fil-C?
 [Fil-C](https://fil-c.org) runs existing C and C++ unchanged and makes it safe at run time, with a garbage collector
