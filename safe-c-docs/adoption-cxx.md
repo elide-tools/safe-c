@@ -32,7 +32,7 @@ yaml-cpp ports, these show up most, in order:
 Safe C++ refuses the before column where it indexes or walks a raw pointer, or calls `new`, with errors like "pointer
 arithmetic is not allowed in Safe C++; use std::span, a container or an index" and "'new' is not allowed in Safe C++;
 use std::make_unique, std::make_shared or a container". The last row is the exception: a pointer you check for null
-first is accepted, and the ports moved to `std::optional` because it says "maybe no value" in the type.
+first is accepted, and the ports moved to `std::optional` because it puts "maybe no value" in the type.
 
 An index is also how objects point at each other: a field `uint32_t parent` (a position in a vector) instead of
 `Node *parent`, which can't dangle when the vector grows.
@@ -83,7 +83,7 @@ std::string_view g(const std::string& name) {
 ```
 
 It's the same idea as `struct Entry<'key, 'val>` in Rust. The compiler also checks that the body of `make`
-really does what its annotation says.
+really matches its annotation.
 
 If your class only holds one view, `[[gsl::Pointer]]` is enough. `std::vector`, `std::optional`,
 `std::array`, `std::deque` and `std::span` of these classes are checked too. Not supported yet: maps and

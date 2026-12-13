@@ -53,7 +53,7 @@ without changing our shipping builds."*<br>
 * ✅ Adopt one file at a time
 * ✅ Check-only mode: keep your existing toolchain
 * ✅ ABI compatible with C and C++ ([details](#adopting))
-* ✅ No runtime cost except bounds checks, as in Rust
+* ✅ No run-time checks except bounds checks, as in Rust
 
 ## Motivation
 
@@ -165,7 +165,7 @@ Safe C ([all the rules](rules.md)):
 
 - A pointer knows how much memory it points at, and every access is in bounds or checked.
 - Memory is set before it is read.
-- A pointer is what its type says. Bytes never become pointers.
+- A pointer is only what its type declares. Bytes never become pointers.
 - Every block of memory has one owner (`_Owned`), which frees it or hands it on.
 - A borrow ends before what it borrows is freed or changed.
 - A shared function has the same annotations in every file, or the program doesn't link.
@@ -260,8 +260,8 @@ You can run them in CI and keep building with your existing compiler.
 
 [Fil-C](https://fil-c.org) also makes C and C++ memory safe, but at run time.
 
-- **Fil-C** runs existing code mostly unchanged. A garbage collector is inserted, which checks all pointer access. A violation panics in production instead of corrupting memory. It costs up to about 4x, and every library, libc included, must be rebuilt with Fil-C.
-- **Safe C and Safe C++** reject these bugs when they compile, so developers find them before users do. Only bounds checks run at run time, and safe files link with any C or C++ code and stock libc. The cost is that you must modify your code to be compliant with this strict compiler.
+- **Fil-C** runs existing code mostly unchanged. A garbage collector is inserted, which checks all pointer access. A violation panics in production instead of corrupting memory. It runs up to about 4x slower, and every library, libc included, must be rebuilt with Fil-C.
+- **Safe C and Safe C++** reject these bugs when they compile, so developers find them before users do. Only bounds checks run at run time, and safe files link with any C or C++ code and stock libc. The downside is that you must modify your code to be compliant with this strict compiler.
 
 Fil-C fits a large program you want to run safely without touching it. Safe C fits code you maintain.
 
@@ -327,7 +327,7 @@ More in [Adopting Safe C](adoption.md) (the four levels a file goes through) and
 
 ## Performance
 
-Most of the checks happen at compile time and add nothing to the binary. The only run-time cost is bounds checks the
+Most of the checks happen at compile time and add nothing to the binary. The only run-time checks are bounds checks the
 compiler can't prove away, plus traps for a few kinds of undefined behavior.
 
 <p align="center">
@@ -419,7 +419,7 @@ that is not yet under `-fsafe-c` or `-fsafe-cxx`, and inside `__unsafe` blocks.
 
 ### Does this add anything over clang-tidy or the Clang static analyzer?
 Yes. clang-tidy and the Clang static analyzer find patterns that are often bugs. The static analyzer follows each path
-separately and inlines calls, so its cost can grow as O(2^n). It stops after a budget, and whatever it didn't reach is
+separately and inlines calls, so its running time can grow as O(2^n). It stops at a fixed limit, and whatever it didn't reach is
 silently skipped. Safe C checks each function on its own against the signatures of what it calls, and merges paths
 where they meet (30 `if`s in a row: about 60 steps instead of 2^30, about a billion paths). It also has ownership,
 lifetime and bounds annotations the analyzers don't. Anything it can't prove safe stays an error instead of being
@@ -429,7 +429,7 @@ silently skipped, so a file that compiles under `-fsafe-c` or `-fsafe-cxx` doesn
 ### What about model checkers like CBMC and ESBMC?
 Bounded model checkers unroll loops up to a fixed bound and hand the whole program to a SAT or SMT solver. Up to that
 bound they are exact, and they can check more than memory safety (your own assertions, overflow). Past the bound they
-say nothing, and the cost grows quickly with program size and bound, so they're used on small, critical code. Safe C
+say nothing, and the running time grows quickly with program size and bound, so they're used on small, critical code. Safe C
 checks one function at a time with no bound, so it scales to large codebases, but only for code written in its subset.
 They work well together: Safe C for the whole codebase, a model checker for the parts where you need more than memory
 safety.
@@ -450,7 +450,7 @@ runs in.
 
 ### How is this different from Fil-C?
 [Fil-C](https://fil-c.org) runs existing C and C++ unchanged and makes it safe at run time, with a garbage collector
-and checked pointers, at a cost in speed and memory. Safe C asks you to annotate (C) or stay inside a subset (C++), and
+and checked pointers, which makes it slower and uses more memory. Safe C has you annotate (C) or stay inside a subset (C++), and
 in return checks at compile time with no garbage collector. [More](#compared-to-fil-c).
 
 ### How is this different from P3390 (Sean Baxter's Safe C++)?
@@ -496,7 +496,7 @@ forms we can prove and refuse the rest:
   and calling `sort` is a compile error.
 - Your own templates that take an iterator pair get the same rule.
 
-The cost is that a template that forwards its own `first, last` to `std::sort` is refused, even if every caller is fine.
+The downside is that a template that forwards its own `first, last` to `std::sort` is refused, even if every caller is fine.
 Pass the range instead. Examples with compiler output: [different containers](https://github.com/safe-c-project/p3390-vs-fsafe-cxx/tree/main/profiles-claims/01-sort-mixed-containers),
 [reversed](https://github.com/safe-c-project/p3390-vs-fsafe-cxx/tree/main/profiles-claims/02-sort-reversed), [dangling](https://github.com/safe-c-project/p3390-vs-fsafe-cxx/tree/main/profiles-claims/03-sort-dangling), [templates](https://github.com/safe-c-project/p3390-vs-fsafe-cxx/tree/main/profiles-claims/04-template-checked-from-body).
 
@@ -528,7 +528,7 @@ The rules, in short:
   (`s.v[0]`).
 - Calling a non-const method on an object, or passing it by non-const reference or pointer, ends every borrow into it.
   A const call ends nothing. A field you didn't pass is untouched: `f(s.w)` leaves `s.v[0]` alone.
-- The compiler decides from the function's declaration, never its body, so this works across files. With no
+- Only the function's declaration is used, never its body, so this works across files. With no
   annotation, a returned borrow is assumed to point into every reference argument; `[[clang::lifetimebound]]`
   narrows that.
 - At a call, an argument can't overlap another argument passed by mutable reference.
@@ -604,7 +604,7 @@ grow(b, b->data);
 // error: two arguments of 'grow' reach the same owner and it may change one; make that parameter 'const', or pass a copy
 ```
 
-Safe C also refuses `restrict`, since it promises that nothing else reaches the memory and nothing checks it.
+Safe C also refuses `restrict`, since it declares that nothing else reaches the memory and nothing checks it.
 
 These rules are modeled in Lean in [safe-c-lean](../safe-c-lean) (Safe C++ in `SafeCxx`), with a proof that a program
 they accept never uses memory that was freed or moved. The model was written from the rules, not from the compiler source, so it
@@ -621,7 +621,7 @@ std::string_view name() { std::string s = load(); return s; }
 // error: stack memory associated with local variable 's' is returned
 ```
 
-The borrow checker asks if the target is changed while it's borrowed. The target is still alive, but a call on it
+The borrow checker checks whether the target is changed while it's borrowed. The target is still alive, but a call on it
 like `push_back` may reallocate or free the memory the reference points into, so using the reference after that call is an error.
 
 ```cpp

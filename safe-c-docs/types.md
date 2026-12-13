@@ -2,8 +2,8 @@
 
 > This page is for C. For C++ see the [Safe C++ guide](safe-cxx.md).
 
-A C library's header says what its functions take and return, but not who frees what or how much memory a pointer
-reaches. Safe C needs both, so out of the box it rejects most calls into a library it knows nothing about. A **types
+A C library's header declares what its functions take and return, but not who frees what or how much memory a pointer
+reaches. Safe C needs both, so out of the box it rejects most calls into a library with no types file. A **types
 file** supplies them without changing the library or your code, like a TypeScript `.d.ts` file.
 
 ```c
@@ -82,7 +82,7 @@ Declare again every function your programs call. Each declaration says:
 | `_Nullable` | may be null (otherwise never null) |
 | `__attribute__((unavailable("use f2")))` | calling it is an error that names the replacement (`deprecated` makes it a warning) |
 
-A function the compiler already has a contract for (`malloc`, `fopen`, the rest of the C library it knows) cannot be
+A function the compiler already has a contract for (`malloc`, `fopen`, the rest of the C library) cannot be
 declared again with different annotations.
 
 When a library header includes another of the library's headers that has a types file, include that types file first,
@@ -95,7 +95,7 @@ else is an error, and a plain redeclaration there gives no contract, so `grep "s
 `grep __unsafe` lists every trusted function. (Until 2026-11-30 a program's own file could restate `struct tm` with an
 `_Owned` field and free what `gmtime_r` set; the fifth round of outside test programs found it.)
 
-A types file is trusted, like an `__unsafe` function: if it says a function frees nothing and the function does free, a
+A types file is trusted, like an `__unsafe` function: if it declares that a function frees nothing and the function does free, a
 use after free compiles. Write each declaration from the library's documentation, and add a test program.
 
 ## Testing one

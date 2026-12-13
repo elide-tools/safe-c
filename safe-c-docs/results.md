@@ -43,7 +43,7 @@ Cases are `strict`: only those whose fixed `good()` version compiles and runs un
 
 **How the suite was ported.** Juliet is written for plain C, so its fixed `good()`
 versions are rejected as written: in a sample of 90 cases (2026-11-22), not one compiled
-unchanged. That is the cost of adopting Safe C, measured. [`juliet-port.ts`](../clang/utils/safe-c/juliet-port.ts)
+unchanged. That is how much code changes to adopt Safe C. [`juliet-port.ts`](../clang/utils/safe-c/juliet-port.ts)
 writes a ported copy (the original stays untouched), making the changes a person
 porting the code would make. None removes a bug, and each was checked on cases where
 the fixed version must run clean and the buggy one must still be caught:
@@ -67,7 +67,7 @@ the fixed version must run clean and the buggy one must still be caught:
   call, against the buffer's bounds: Safe C rejects the check at the call, since the
   callee could change the buffer after it. A buffer with no terminator still traps.
 - Variants 63 and 64 pass the data pointer's address; Safe C has no rule for a pointer to
-  a borrowed pointer, so it travels in a one-field `_View` struct, as the error asks.
+  a borrowed pointer, so it travels in a one-field `_View` struct, as the error suggests.
   Variant 34 reads back the union member it wrote (both have the same type and value).
 - Where a source function mallocs the data and the caller frees it, the source takes and
   returns an `_Owned` pointer, and variant 31's copy owns the block it passes on.
@@ -113,7 +113,7 @@ not one composed result, and they leave out casts between layouts, threads, func
 pointers and variadics (each model's README lists what it omits). Nothing proves Clang
 implements the models; Juliet, the ports and the fuzzer test that.
 
-**Real code.** The second number is porting cost. Each port is in
+**Real code.** The second number is how much code the port changed. Each port is in
 [safe-c-notes/ports/](../safe-c-notes/ports/), pristine first, so `git log -p` shows what
 it took. The same source builds with Safe C, Apple clang and gcc.
 

@@ -140,7 +140,7 @@ small functions around the terminal.
 
 ## The standard library
 
-Not rewritten. The compiler knows what each C function frees, keeps and returns. Of 118 C99 functions, 98 are checked as they are
+Not rewritten. The compiler has a contract for what each C function frees, keeps and returns. Of 118 C99 functions, 98 are checked as they are
 and 20 are errors that name a replacement (`clang/utils/safe-c/libc/check.sh`).
 
 [The 47 functions that are errors, and what to use instead.](library.md)
@@ -187,7 +187,7 @@ To see it first: [try/](../try) has small programs with one bug each, and the co
    | `_View` | a struct that borrows, kept on the stack |
 
 4. **Not ready to fix a spot?** `__unsafe { }` around it, or `#pragma clang safe_c legacy` at the top of a header. A plain C
-   library is called through a [types file](types.md), or from a small `__unsafe` function whose signature says who
+   library is called through a [types file](types.md), or from a small `__unsafe` function whose signature states who
    frees what. An `__unsafe { }` block is not enough: it lifts every rule except ownership.
 5. **Still building with gcc, MSVC or plain clang?** Copy [safe-c-std/safec.h](../safe-c-std/safec.h) into the project and
    `#include "safec.h"` in each file. Other compilers see the annotations as nothing. Under `-fsafe-c` the compiler's own copy
@@ -202,13 +202,13 @@ Every annotation: [annotations](annotations.md). Every rule: [rules](rules.md) (
 |---|---|
 | **Rules proved, compiler tested** | all 46 rules are proved sound in Lean 4, in small models that each leave things out (listed in COVERAGE-2026-11-30*.md) ([safe-c-lean](../safe-c-lean)); that clang follows them is tested, not proved, as with Rust (RustBelt proves a model of Rust, not rustc) |
 | **Tested from outside** | twenty rounds of test programs written only from these docs, by AI agents that never saw the compiler's source (no outside person has reviewed it yet). Memory: 34, 32, 33 and 19 root causes in the first four rounds, then 1, 1, 3 and 1 in rounds five to eight, and none in round nine (196 programs; one compiler crash on code it rejects), all on 2026-11-30. The last holes were `(p + k)->f` without a range check and `alloc_size` functions promising more than they allocate. Threads: eleven rounds, between 7 and 26 races each, 17 in the last: not falling yet. All are fixed, and the programs (1,329 of them) are gates that run on every change. Round nine is the first to come back clean; one clean round is not proof |
-| **Fuzzed** | 20,000 random programs (2026-11-30): of the 3,169 Safe C accepted, none had a memory error at run time; 13,215 it rejected had one, which ASan confirmed; 3,616 it rejected had none (the cost: correct code it cannot yet show is safe). The generator is ours, so it varies only shapes we thought of |
+| **Fuzzed** | 20,000 random programs (2026-11-30): of the 3,169 Safe C accepted, none had a memory error at run time; 13,215 it rejected had one, which ASan confirmed; 3,616 it rejected had none (correct code it cannot show is safe). The generator is ours, so it varies only shapes we thought of |
 | **Library contracts are trusted** | a types file says what a C library function frees and how far it reads; nothing can check that against the library's compiled code, the same as Rust's `extern` blocks or TypeScript's `.d.ts` files. Every such file carries `#pragma clang safe_c types`, so they are easy to find and review |
 | **Threads** | a thread gets a job it owns, with no borrows in it ([`thread.h`](../safe-c-std/thread.h)); shared data is reached only under its `_Guarded_by` lock; a global any thread could change is `_Thread_local`, `_Atomic`, guarded, `const` or `__unsafe`; the `races` gate runs accepted thread programs under ThreadSanitizer and checks racy ones are rejected; `thread.h`'s spawn, join and mutex are proved in Lean to be memory safe and to do what the threads model assumes, given POSIX threads ([THREADIMPL.md](../safe-c-lean/THREADIMPL.md)) |
 | **Containers** | `vec.h` holds owners (`VEC_OWNED`); `map.h` holds plain data |
 | **Heap contents** | `malloc` and `realloc` return zeroed bytes; a block another library allocated (`strdup` in libc) can still bring a few stale bytes of slack through a `realloc` |
 | **Platform** | macOS (arm64) with Apple's SDK; Linux builds, but glibc's headers have no annotations |
-| **Cost** | 0% to 7% run time on the programs above, against the same code in plain Clang; ported libraries from 0.58x to 1.28x |
+| **Speed** | 0% to 7% run time on the programs above, against the same code in plain Clang; ported libraries from 0.58x to 1.28x |
 
 Ported libraries: jsmn, inih, parson, puff (zlib's reference inflate) and cJSON with ownership on (cJSON's references are not sound), lz4 and zlib (inflate and deflate, [PORT.md](../safe-c-notes/ports/zlib/PORT.md)) without. Calling an unported library: [the FFmpeg demo](../safe-c-notes/demos/ffmpeg), which decodes video through stock FFmpeg with about 80 lines of types in four files and two trusted functions, and stops six common FFmpeg mistakes. Every open item:
 [open issues](../safe-c-notes/review-2026-11-23.md), and `clang/utils/safe-c/holes`.
