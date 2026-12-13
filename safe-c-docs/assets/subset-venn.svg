@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 380" width="860" height="380" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<style>
+  .lang{fill:#eef1f5;stroke:#9aa6b6;stroke-width:1.5}
+  .sub{fill:#cfe0f5;stroke:#00599c;stroke-width:2;fill-opacity:.9}
+  .ann{fill:#ffd9b0;stroke:#d1600f;stroke-width:2;fill-opacity:.85}
+  text{text-anchor:middle;fill:#1f2733}
+  .t{font-size:15px;font-weight:600}
+  .s{font-size:12px;fill:#4a5566}
+  .cap{font-size:14px;fill:#1f2733}
+</style>
+<rect width="860" height="380" fill="#fff"/>
+
+  <circle cx="220" cy="175" r="150" class="lang"/>
+  <text x="220" y="57" class="t">ISO C</text>
+  <text x="220" y="75" class="s">everything that compiles today</text>
+  <circle cx="190" cy="193" r="82" class="sub"/>
+  <circle cx="266" cy="179" r="60" class="ann"/>
+  <text x="172" y="189" class="t">checked</text>
+  <text x="172" y="207" class="t">subset</text>
+  <text x="270" y="183" class="t">annotations</text><text x="270" y="201" class="s">_Owned, _View,</text><text x="270" y="216" class="s">__counted_by</text>
+  <text x="220" y="362" class="cap">Safe C = the checked subset + annotations</text>
+
+  <circle cx="640" cy="175" r="150" class="lang"/>
+  <text x="640" y="57" class="t">ISO C++</text>
+  <text x="640" y="75" class="s">everything that compiles today</text>
+  <circle cx="610" cy="193" r="82" class="sub"/>
+  <circle cx="686" cy="179" r="56" class="ann"/>
+  <text x="592" y="189" class="t">checked</text>
+  <text x="592" y="207" class="t">subset</text>
+  <text x="690" y="183" class="t">attributes</text><text x="690" y="201" class="s">lifetimebound,</text><text x="690" y="216" class="s">gsl::Pointer</text>
+  <text x="640" y="362" class="cap">Safe C++ = the checked subset + a few attributes</text>
+</svg>

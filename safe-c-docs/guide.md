@@ -155,6 +155,32 @@ Built on:
 </p>
 
 
+### The rules, in short
+
+<p align="center">
+  <a href="assets/subset-venn.svg"><img src="assets/subset-venn.svg" alt="Venn diagram. Inside ISO C is the checked subset, plus Safe C annotations like _Owned, _View and __counted_by, which overlap it: Safe C is the checked subset plus annotations. Inside ISO C++ is the checked subset, plus a few attributes like lifetimebound and gsl::Pointer: Safe C++ is the checked subset plus a few attributes. Both stay inside the ISO language." width="720"></a>
+</p>
+
+Safe C ([all the rules](rules.md)):
+
+- A pointer knows how much memory it points at, and every access is in bounds or checked.
+- Memory is set before it is read.
+- A pointer is what its type says. Bytes never become pointers.
+- Every block of memory has one owner (`_Owned`), which frees it or hands it on.
+- A borrow ends before what it borrows is freed or changed.
+- A shared function has the same annotations in every file, or the program doesn't link.
+- Shared data is reached only with its lock, and a thread owns what it is given.
+
+Safe C++ ([all the rules](safe-cxx-rules.md)):
+
+- No raw memory: `new`, `delete`, pointer math, unchecked casts and unions are refused.
+- A reference, view or iterator can't be used after something moves or frees what it points into.
+- Fields and containers hold owning types or checked view classes, not bare references.
+- No use after move, and no `*p` on a pointer or optional that may be null without a check.
+- Indexing and iterators are bounds checked by hardened libc++.
+- No mutable globals. A thread gets only what it owns, and shares data through a locked class, an atomic or a `std::shared_ptr<const T>`.
+- Anything the compiler can't check goes in `__unsafe`.
+
 ### Verifiable safety means refusing some valid C/C++
 
 C and C++ have evolved for decades from unsafe foundations, with backward compatibility along the way. This necessarily means we will need to restrict use of parts of C/C++ to isolate the safe parts.
