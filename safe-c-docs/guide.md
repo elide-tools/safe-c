@@ -343,9 +343,9 @@ or not a test covers it. The bounds checks stay in the build you ship. ASan is s
 
 ## Evidence
 
-**We can no longer break it.** We have attacked Safe C with blind agent rounds, fuzzing, NIST's Juliet suite and real
-CVEs, and we cannot write a program that gets past the compiler and still has one of these bugs. Every hole we ever found
-is closed and kept as a test. Now we are asking you to try: [report a memory safety bug](https://github.com/safe-c-project/safe-c/issues/new?template=hole.md).
+We've tried hard to break Safe C: blind agent rounds, fuzzing, NIST's Juliet suite and real CVEs. Every hole we
+found is closed and kept as a test, and we can no longer write a program that gets past the compiler with one of these
+bugs. If you can, please [report it](https://github.com/safe-c-project/safe-c/issues/new?template=hole.md).
 
 | Test | Result |
 |---|---|
