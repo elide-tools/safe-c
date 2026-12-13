@@ -1898,7 +1898,9 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
       KV.second.Why = "its variable's scope ended";
     }
   Var X;
-  X.Name = Op.getName().str();
+  // CIR marks the return value slot with return_slot and leaves it unnamed;
+  // the rest of this pass knows it by its old name.
+  X.Name = Op.getReturnSlot() ? std::string("__retval") : Op.getName().str();
   X.Pointer = isPtr(T);
   const ParmVarDecl *Parm = nullptr;
   for (const ParmVarDecl *P : FD->parameters())
