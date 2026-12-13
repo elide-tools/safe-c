@@ -158,7 +158,7 @@ Built on:
 ### The rules, in short
 
 <p align="center">
-  <a href="assets/subset-venn.svg"><img src="assets/subset-venn.svg" alt="Venn diagram. Inside ISO C is the checked subset, plus Safe C annotations like _Owned, _View and __counted_by, which overlap it: Safe C is the checked subset plus annotations. Inside ISO C++ is the checked subset, plus a few attributes like lifetimebound and gsl::Pointer: Safe C++ is the checked subset plus a few attributes. Both stay inside the ISO language." width="720"></a>
+  <a href="assets/subset-venn.svg"><img src="assets/subset-venn.svg" alt="Venn diagram. Inside ISO C, the green region is Safe C: the checked subset plus annotations like _Owned, _View and __counted_by. The rest of ISO C (pointer casts, unions of pointers, unchecked library calls) is refused. Inside ISO C++, the green region is Safe C++: the checked subset plus a few attributes like lifetimebound and gsl::Pointer. The rest (new, delete, pointer math, unchecked casts, unions) is refused." width="720"></a>
 </p>
 
 Safe C ([all the rules](rules.md)):
