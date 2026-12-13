@@ -439,12 +439,12 @@ A few parts have to live in the compiler:
 
 - Safe C adds type qualifiers (`_Owned`, `_View`). Only the compiler's type checker can add those; clang-tidy, the
   static analyzer and plugins run on code that was already type checked.
-- Bounds are checked at run time, so the checks have to be inserted when the code is generated.
 - The checks build on analyses that already live in the compiler (lifetime safety, thread safety, `-fbounds-safety`),
   extended in this fork.
+- Bounds are checked at run time, so the checks have to be inserted when the code is generated.
 
 A plugin could do part of Safe C++, which adds no new syntax, but it has to be built for the exact Clang version it
-runs in, and Apple's Clang doesn't export the symbols a plugin needs.
+runs in.
 
 ### How is this different from Fil-C?
 [Fil-C](https://fil-c.org) runs existing C and C++ unchanged and makes it safe at run time, with a garbage collector
