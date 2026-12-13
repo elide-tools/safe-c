@@ -441,6 +441,8 @@ A few parts have to live in the compiler:
   static analyzer and plugins run on code that was already type checked.
 - The checks build on analyses that already live in the compiler (lifetime safety, thread safety, `-fbounds-safety`),
   extended in this fork.
+- Safe C's ownership checker runs on [ClangIR](https://llvm.github.io/clangir/), an intermediate form inside the
+  compiler that clang-tidy and plugins don't work on.
 - Bounds are checked at run time, so the checks have to be inserted when the code is generated.
 
 A plugin could do part of Safe C++, which adds no new syntax, but it has to be built for the exact Clang version it
