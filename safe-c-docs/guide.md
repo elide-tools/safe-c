@@ -434,11 +434,12 @@ checks one function at a time with no bound, so it scales to large codebases, bu
 They work well together: Safe C for the whole codebase, a model checker for the parts where you need more than memory
 safety.
 
-### Does Safe C++ need the C++ standard library?
-No. Checked code can't use raw pointers, `new` or pointer math, so it needs some container and view types, but they
-don't have to be `std::`. Write your own, mark them `[[gsl::Owner]]` or `[[gsl::Pointer]]`, and include their header
-with `-isystem`. They are trusted like `std::vector`, and the code that uses them is checked: holding a reference into
-one across a `push` is still an error. Your own `operator[]` has to check bounds. See
+### Can I write my own vector or other container?
+Yes. Write it in a header included with `-isystem` and mark it `[[gsl::Owner]]` (or `[[gsl::Pointer]]` for a view). The
+header is trusted like `std::vector`, so inside it you can use raw pointers and `new`, including the `unique_ptr<T[]>`
+or raw buffer a vector needs. Checked code can't index those, which is why a container lives in a trusted header. All the
+code that uses your container is checked: holding a reference into it across a `push` is still an error. Your own
+`operator[]` has to check bounds. This also works with no C++ standard library at all (`-nostdinc++`). See
 [Your own containers](safe-cxx-rules.md#your-own-containers).
 
 ### Why a Clang fork, and not a clang-tidy check or a plugin?
