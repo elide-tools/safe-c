@@ -218,7 +218,8 @@ as one value that borrows everything any element borrows:
 
 A container library of your own is trusted the way libc++ is when it is included as a system header (`-isystem`).
 Mark each container `[[gsl::Owner]]`; nothing else changes in the library. Its own code (raw storage, destructor, copies,
-`swap`) is not checked, as with `std::vector`. The code that uses it is:
+`swap`) is not checked, as with `std::vector`. This works with no C++ standard library at all (`-nostdinc++`).
+The code that uses it is:
 
 - A method that returns a reference or view borrows the object (`int &r = v[0];`), shared if the method is const. A free
   function of the library that takes the container borrows from it.
