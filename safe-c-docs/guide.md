@@ -434,6 +434,18 @@ checks one function at a time with no bound, so it scales to large codebases, bu
 They work well together: Safe C for the whole codebase, a model checker for the parts where you need more than memory
 safety.
 
+### Why a Clang fork, and not a clang-tidy check or a plugin?
+A few parts have to live in the compiler:
+
+- Safe C adds type qualifiers (`_Owned`, `_View`). Only the compiler's type checker can add those; clang-tidy, the
+  static analyzer and plugins run on code that was already type checked.
+- Bounds are checked at run time, so the checks have to be inserted when the code is generated.
+- The checks build on analyses that already live in the compiler (lifetime safety, thread safety, `-fbounds-safety`),
+  extended in this fork.
+
+A plugin could do part of Safe C++, which adds no new syntax, but it has to be built for the exact Clang version it
+runs in, and Apple's Clang doesn't export the symbols a plugin needs.
+
 ### How is this different from Fil-C?
 [Fil-C](https://fil-c.org) runs existing C and C++ unchanged and makes it safe at run time, with a garbage collector
 and checked pointers, at a cost in speed and memory. Safe C asks you to annotate (C) or stay inside a subset (C++), and
