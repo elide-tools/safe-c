@@ -343,16 +343,13 @@ or not a test covers it. The bounds checks stay in the build you ship. ASan is s
 
 ## Evidence
 
-We've tried hard to break Safe C: blind agent rounds, fuzzing, NIST's Juliet suite and real CVEs. Every hole we
+We've tried hard to break Safe C: fuzzing, NIST's Juliet suite and real CVEs. Every hole we
 found is closed and kept as a test, and we can no longer write a program that gets past the compiler with one of these
 bugs. If you can, please [report it](https://github.com/safe-c-project/safe-c/issues/new?template=hole.md).
 
 | Test | Result |
 |---|---|
 | Real CVEs (Magma benchmark), written as Safe C ([tests](../clang/utils/safe-c/cve)) | 21 of 21 bugs blocked, fixed versions run |
-| Programs written to break it (memory) ([tests](../clang/utils/safe-c/holes)) | 10,394, no holes |
-| Blind attack rounds on threads ([tests](../clang/utils/safe-c/races)) | 16 rounds; the last two (about 450 programs) found no holes. Every earlier hole is closed and kept as a test (1,373 programs) |
-| Blind attack rounds on memory ([tests](../clang/utils/safe-c/holes)) | 13 rounds; the last (242 programs, single- and two-file) found no holes in the compiler |
 | NIST Juliet suite, ported ([notes](../safe-c-notes/juliet.md)) | 8,330 cases, none missed: 645 of 645 rejected at compile time, 7,371 of 7,371 trapped at the bad access |
 | Rules proved sound in Lean ([proofs](../safe-c-lean)) | 46 of 46, and each model's "not modeled" list audited against the compiler |
 | Real C libraries ported | 11 ([zlib](../safe-c-notes/ports/zlib), [lz4](../safe-c-notes/ports/lz4), [stb_image](../safe-c-notes/ports/stb_image), [parson](../safe-c-notes/ports/parson), [cJSON](../safe-c-notes/ports/cjson), [inih](../safe-c-notes/ports/inih), [jsmn](../safe-c-notes/ports/jsmn), [heatshrink](../safe-c-notes/ports/heatshrink), [lwrb](../safe-c-notes/ports/lwrb), [minmea](../safe-c-notes/ports/minmea), [puff](../safe-c-notes/ports/puff)) pass their own tests with bounds checks on; ownership checking is not turned on for them yet |
