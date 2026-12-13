@@ -49,7 +49,7 @@ without changing our shipping builds."*<br>
 ## Features
 * ✅ Memory safety checked at compile time
 * ✅ Unsafe code marked with `__unsafe`
-* ✅ AI-friendly: errors say what to write instead
+* ✅ AI-friendly: every error comes with a suggested fix
 * ✅ Adopt one file at a time
 * ✅ Check-only mode: keep your existing toolchain
 * ✅ ABI compatible with C and C++ ([details](#adopting))

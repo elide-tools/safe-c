@@ -18,7 +18,7 @@ The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
 
 ## What it does to your code
 
-- **It's still C and C++.** You write a checked subset of the language you already use. The parts that can't be checked (`new`, raw pointer math, unchecked casts) are refused, and each error says what to write instead.
+- **It's still C and C++.** You write a checked subset of the language you already use. The parts that can't be checked (`new`, raw pointer math, unchecked casts) are refused, and each error comes with a suggested fix.
 - **C++ needs almost no annotations.** Most of a port is ordinary C++ with a few rewrites. C needs ownership annotations like `_Owned` and `__counted_by`.
 - **One file at a time.** Checked and unchecked files link together. Code you can't check yet goes in `__unsafe`.
 - **Costs about what Rust costs.** Everything is checked at compile time except bounds, which are checked at run time.
