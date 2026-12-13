@@ -9,7 +9,7 @@ A static analyzer that checks C and C++ for memory safety at compile time. Run i
 
 The goal: if `safecc` or `safec++` compiles it, it is as safe as Rust.
 
-**Status:** alpha, ready for testing. [Try it in the browser](https://safe-c-project.github.io/).
+**Status:** alpha, ready for testing. [Try it in the browser](https://safe-c-project.github.io/playground/).
 
 <p align="center">
   <img src="safe-c-docs/assets/error-c.svg" alt="safecc rejects reading score after free(score); clang -Wall -Wextra gives no warning" width="410">

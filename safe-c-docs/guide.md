@@ -5,7 +5,7 @@
 
 # Safe C and Safe C++
 
-**C and C++ with compile-time memory safety guarantees as strong as Rust.** *[Online playground](https://safe-c-project.github.io/)*
+**C and C++ with compile-time memory safety guarantees as strong as Rust.** *[Online playground](https://safe-c-project.github.io/playground/)*
 
 **Goal:** if `safecc` or `safec++` compiles it, it is as safe as Rust.
 
@@ -182,7 +182,7 @@ literal or `c_str()` (so `memcpy`, `strlen(&c)`, `std::fill_n(v.data(), ...)`).
 
 There are several ways.
 
-**In the browser.** [Try Safe C and Safe C++ in the browser](https://safe-c-project.github.io/): the compiler runs in the page (WebAssembly), and
+**In the browser.** [Try Safe C and Safe C++ in the browser](https://safe-c-project.github.io/playground/): the compiler runs in the page (WebAssembly), and
 each example compiles with `-fsafe-c` (or `-fsafe-cxx`) and as plain C (or C++) side by side, with the exact command shown. Safe C++ is checked only, not run.
 
 **Install.** Homebrew (macOS arm64, Linux x86_64 and arm64):
