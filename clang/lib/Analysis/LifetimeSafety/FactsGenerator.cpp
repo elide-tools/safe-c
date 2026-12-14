@@ -3911,6 +3911,15 @@ llvm::SmallVector<Fact *> FactsGenerator::issuePlaceholderLoans() {
       }
     }
   }
+  // Safe C++: a caller may pass any two iterators of one container type from
+  // the same container (they are taken as a range), so they may point at the
+  // same element. Each gets the others' loans too: a change through one ends
+  // borrows taken through the other.
+  llvm::StringMap<llvm::SmallVector<std::pair<OriginID, LoanID>, 2>>
+      IterGroups;
+  bool GroupIters = AC.getASTContext().getLangOpts().SafeCXX &&
+                    !isInStlNamespace(FD);
+  PrintingPolicy PP(AC.getASTContext().getLangOpts());
   for (const ParmVarDecl *PVD : FD->parameters()) {
     OriginList *List = getOriginsList(*PVD);
     if (!List)
@@ -3918,6 +3927,18 @@ llvm::SmallVector<Fact *> FactsGenerator::issuePlaceholderLoans() {
     const Loan *L = FactMgr.getLoanMgr().createPlaceholderLoan(PVD);
     PlaceholderLoanFacts.push_back(
         FactMgr.createFact<IssueFact>(L->getID(), List->getOuterOriginID()));
+    QualType PT = PVD->getType()
+                      .getNonReferenceType()
+                      .getUnqualifiedType()
+                      .getCanonicalType();
+    if (GroupIters && isLibraryIteratorType(PT)) {
+      // iterator and const_iterator differ only in a const on the element,
+      // as the call site groups them.
+      std::string Key = PT.getAsString(PP);
+      for (size_t P; (P = Key.find("const ")) != std::string::npos;)
+        Key.erase(P, 6);
+      IterGroups[Key].push_back({List->getOuterOriginID(), L->getID()});
+    }
     // Safe C++: a reference to a view also gets a loan on what the view points
     // into (P.**). A view class method returns those targets without the
     // reference's own loan, so without it returning b.get() for a
@@ -3932,6 +3953,14 @@ llvm::SmallVector<Fact *> FactsGenerator::issuePlaceholderLoans() {
             FactMgr.createFact<IssueFact>(IL->getID(), Inner->getOuterOriginID()));
       }
   }
+  // An IssueFact replaces an origin's loans, so the others' are added with a
+  // flow that keeps them.
+  for (const auto &G : IterGroups)
+    for (const auto &[O, _] : G.second)
+      for (const auto &[Other, OL] : G.second)
+        if (Other != O)
+          PlaceholderLoanFacts.push_back(FactMgr.createFact<OriginFlowFact>(
+              O, Other, /*Kill=*/false));
   return PlaceholderLoanFacts;
 }
 
