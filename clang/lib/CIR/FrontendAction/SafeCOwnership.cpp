@@ -18,6 +18,8 @@
 #include "mlir/Pass/PassManager.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/SafeCTypes.h"
+// CIRGenerator.h needs mlir::ModuleOp; LLVM 23 does not forward-declare it.
+#include "mlir/IR/BuiltinOps.h"
 #include "clang/CIR/CIRGenerator.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
 #include "clang/CIR/Dialect/Passes.h"

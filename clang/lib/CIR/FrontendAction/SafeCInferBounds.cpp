@@ -62,6 +62,8 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Basic/SourceManager.h"
+// CIRGenerator.h needs mlir::ModuleOp; LLVM 23 does not forward-declare it.
+#include "mlir/IR/BuiltinOps.h"
 #include "clang/CIR/CIRGenerator.h"
 #include "clang/CIR/Dialect/IR/CIRDialect.h"
 #include "clang/CIR/Interfaces/CIRLoopOpInterface.h"
