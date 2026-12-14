@@ -93,7 +93,20 @@ public:
 
   bool verifyModule() const;
 
+  /// Return the Decl that generated the given mangled name, if known. Used
+  /// to recover a source location for backend diagnostics (e.g. frame-size
+  /// or resource-limit warnings) that lack debug info.
+  /// (elide/23.x: backported from LLVM main for Safe C's ownership check.)
+  const clang::Decl *getDeclForMangledName(llvm::StringRef mangledName);
+
   void emitDeferredDecls();
+
+  /// The name of the CIR record type made for this record ("A", or "A.0" for
+  /// a second 'struct A' in another scope), or "" if it has none.
+  llvm::StringRef getRecordTypeName(const clang::RecordDecl *rd);
+
+  /// Generate these even if nothing refers to them.
+  void emitEvenIfUnused(llvm::ArrayRef<const clang::FunctionDecl *> fns);
 };
 
 } // namespace cir

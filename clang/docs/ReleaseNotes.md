@@ -488,6 +488,24 @@ features cannot lower the translation-unit ABI level;
   `-fsanitize=shadow-call-stack`. The selected register must also be reserved
   with the matching `-ffixed-<reg>`.
 
+- New option `-f[no-]nullability-safety` added to enable a
+  flow-sensitive, intraprocedural analysis that diagnoses uses of `_Nullable`
+  pointers that may be null on the path where they occur. It is off by default.
+
+- New option `-fnullability-default=` added to control how unannotated
+  pointers are treated by the flow-sensitive nullability analysis. Accepted
+  values are `unspecified` (the default), `nullable`, and `nonnull`; a
+  non-`unspecified` value also opts every function in the translation unit
+  into the analysis.
+
+- New option `-fno-nullability-libc-nullable-returns` added to stop the
+  nullability analysis from treating C library functions that return null on
+  failure (`malloc`, `fopen`, `getenv`, ...) as returning `_Nullable`.
+
+- New option `-fno-nullability-libc-nonnull-params` added to stop the
+  nullability analysis from treating C library and POSIX pointer parameters
+  that must not be null (`strlen`, `fclose`, `strcmp`, ...) as `_Nonnull`.
+
 ### Deprecated Compiler Flags
 
 ### Modified Compiler Flags
@@ -619,6 +637,22 @@ features cannot lower the translation-unit ABI level;
   diagnosed and ignored when applied to anything else.
 
 ### Improvements to Clang's diagnostics
+
+- Added the `-Wnullability-safety` family of warnings, driven by a new
+  flow-sensitive, intraprocedural nullability analysis (enabled with
+  `-fnullability-safety`). It tracks null checks through the control
+  flow of a function and warns about dereferences, arithmetic, returns,
+  assignments, and arguments where a `_Nullable` pointer may be null on that
+  path, via the subgroups `-Wnullability-safety-dereference`,
+  `-Wnullability-safety-arithmetic`, `-Wnullability-safety-return`,
+  `-Wnullability-safety-assignment`, and `-Wnullability-safety-argument`. The analysis
+  recognizes common narrowing idioms and models `std::unique_ptr` /
+  `shared_ptr` / `weak_ptr`, and is opt-in per function (via
+  `#pragma clang assume_nonnull` regions, explicit annotations, a use of an
+  annotated declaration in the body, or `-fnullability-default=`). The `NullabilitySafety` SSAF summaries and the
+  `nullability-annotations` source transformation infer and insert
+  annotations across a whole program. See the User's Manual and Language Extensions
+  documentation for details.
 
 - Fixed `-Wunused-parameter` to diagnose coroutine parameters that are only
   considered during allocation function lookup or promise object

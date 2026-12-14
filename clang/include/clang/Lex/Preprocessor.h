@@ -3020,11 +3020,22 @@ private:
   // Pragmas.
   void HandlePragmaDirective(PragmaIntroducer Introducer);
 
+  llvm::SmallDenseSet<FileID, 4> SafeCTypesFiles;
+
 public:
   void HandlePragmaOnce(Token &OnceTok);
   void HandlePragmaMark(Token &MarkTok);
   void HandlePragmaPoison();
-  void HandlePragmaSystemHeader(Token &SysHeaderTok);
+  /// \p SafeCLegacy: from "#pragma clang safe_c legacy", which Safe C allows.
+  void HandlePragmaSystemHeader(Token &SysHeaderTok, bool SafeCLegacy = false);
+  /// Safe C: files that hold "#pragma clang safe_c types". Their
+  /// redeclarations of library functions and restatements of library structs
+  /// are believed as contracts; nowhere else are they.
+  void markSafeCTypesFile(FileID F) { SafeCTypesFiles.insert(F); }
+  bool isSafeCTypesFile(SourceLocation L) const {
+    return L.isValid() &&
+           SafeCTypesFiles.count(SourceMgr.getFileID(SourceMgr.getExpansionLoc(L)));
+  }
   void HandlePragmaDependency(Token &DependencyTok);
   void HandlePragmaPushMacro(Token &Tok);
   void HandlePragmaPopMacro(Token &Tok);

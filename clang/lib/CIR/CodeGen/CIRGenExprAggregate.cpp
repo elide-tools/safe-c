@@ -324,6 +324,27 @@ public:
                          s->getStmtClassName());
   }
   void VisitParenExpr(ParenExpr *pe) { Visit(pe->getSubExpr()); }
+  // -fbounds-safety nodes: see ScalarExprEmitter::emitAsPlainPointer.
+  void VisitMaterializeSequenceExpr(MaterializeSequenceExpr *e) {
+    if (e->isBinding())
+      cgf.bindMaterializedValues(e);
+    Visit(e->getWrappedExpr());
+    if (e->isUnbinding())
+      cgf.unbindMaterializedValues(e);
+  }
+  void VisitBoundsCheckExpr(BoundsCheckExpr *e) {
+    llvm::SmallVector<CIRGenFunction::OpaqueValueMappingData, 4> bindings;
+    for (OpaqueValueExpr *ov : e->opaquevalues())
+      bindings.push_back(CIRGenFunction::OpaqueValueMappingData::bind(
+          cgf, ov, ov->getSourceExpr()));
+    Visit(e->getGuardedExpr());
+    for (CIRGenFunction::OpaqueValueMappingData &b : bindings)
+      b.unbind(cgf);
+  }
+  void VisitPredefinedBoundsCheckExpr(PredefinedBoundsCheckExpr *e) {
+    Visit(e->getGuardedExpr());
+  }
+  void VisitAssumptionExpr(AssumptionExpr *e) { Visit(e->getWrappedExpr()); }
   void VisitGenericSelectionExpr(GenericSelectionExpr *ge) {
     Visit(ge->getResultExpr());
   }
@@ -623,8 +644,10 @@ public:
     Visit(e->getSubExpr());
   }
   void VisitOpaqueValueExpr(OpaqueValueExpr *e) {
-    cgf.cgm.errorNYI(e->getSourceRange(),
-                     "AggExprEmitter: VisitOpaqueValueExpr");
+    if (e->isUnique())
+      Visit(e->getSourceExpr());
+    else
+      emitFinalDestCopy(e->getType(), cgf.getOrCreateOpaqueLValueMapping(e));
   }
 
   void VisitPseudoObjectExpr(PseudoObjectExpr *e) {
@@ -1087,8 +1110,11 @@ void AggExprEmitter::withReturnValueSlot(
 }
 
 void AggExprEmitter::VisitInitListExpr(InitListExpr *e) {
-  if (e->hadArrayRangeDesignator())
-    llvm_unreachable("GNU array range designator extension");
+  if (e->hadArrayRangeDesignator()) {
+    // Reachable from user code ([0 ... 3] = x): an error, not a crash.
+    cgf.cgm.errorNYI(e->getSourceRange(), "GNU array range designator");
+    return;
+  }
 
   if (e->isTransparent())
     return Visit(e->getInit(0));

@@ -1,0 +1,533 @@
+//===- SafeCTypes.cpp - what a Safe C type promises --------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+#include "clang/AST/SafeCTypes.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
+#include "clang/AST/Decl.h"
+#include "clang/AST/Expr.h"
+#include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
+#include <functional>
+
+namespace clang::safec {
+
+const Expr *peel(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    const auto *OVE = dyn_cast<OpaqueValueExpr>(E);
+    if (!OVE || !OVE->getSourceExpr())
+      return E;
+    E = OVE->getSourceExpr();
+  }
+}
+
+const Expr *peelBounds(const Expr *E) {
+  for (unsigned I = 0; E && I < 16; ++I) {
+    E = E->IgnoreParenCasts();
+    if (const auto *O = dyn_cast<OpaqueValueExpr>(E); O && O->getSourceExpr())
+      E = O->getSourceExpr();
+    else if (const auto *P = dyn_cast<BoundsSafetyPointerPromotionExpr>(E))
+      E = P->getPointer();
+    else if (const auto *B = dyn_cast<BoundsCheckExpr>(E))
+      E = B->getGuardedExpr();
+    else if (const auto *B = dyn_cast<PredefinedBoundsCheckExpr>(E))
+      E = B->getGuardedExpr();
+    else if (const auto *M = dyn_cast<MaterializeSequenceExpr>(E))
+      E = M->getWrappedExpr();
+    else if (const auto *T = dyn_cast<TerminatedByFromIndexableExpr>(E))
+      E = T->getPointer();
+    else
+      return E;
+  }
+  return E;
+}
+
+/// What a pointer type promises a caller, beyond its C type: the ownership
+/// kind, and its bounds (with the parameters a count names, by position).
+std::string promise(QualType T) {
+  std::string Out = pointerKind(T).str();
+  if (const auto *CAT = T->getAs<CountAttributedType>()) {
+    Out += "|count" + std::to_string(int(CAT->getKind())) + ":";
+    struct Printer : RecursiveASTVisitor<Printer> {
+      std::string Out;
+      bool VisitDeclRefExpr(DeclRefExpr *E) {
+        if (const auto *P = dyn_cast<ParmVarDecl>(E->getDecl()))
+          Out += "#" + std::to_string(P->getFunctionScopeIndex());
+        else
+          Out += E->getDecl()->getNameAsString();
+        Out += ",";
+        return true;
+      }
+      bool VisitIntegerLiteral(IntegerLiteral *E) {
+        Out += llvm::toString(E->getValue(), 10, false) + ",";
+        return true;
+      }
+      bool VisitBinaryOperator(BinaryOperator *E) {
+        Out += E->getOpcodeStr().str();
+        return true;
+      }
+    } P;
+    P.TraverseStmt(CAT->getCountExpr());
+    Out += P.Out;
+  } else if (T->isBoundsAttributedType()) {
+    Out += "|bounds";
+  } else if (const auto *VT = T->getAs<ValueTerminatedType>()) {
+    // '__null_terminated' and '__terminated_by(0)' are one promise.
+    const Expr *E = VT->getTerminatorExpr()->IgnoreParenImpCasts();
+    Out += "|terminated";
+    if (const auto *I = dyn_cast<IntegerLiteral>(E))
+      Out += llvm::toString(I->getValue(), 10, false);
+    else if (const auto *C = dyn_cast<CharacterLiteral>(E))
+      Out += std::to_string(C->getValue());
+    else
+      Out += "?";
+  }
+  if (T->isPointerType() && T->getPointeeType()->isPointerType())
+    Out += "*" + promise(T->getPointeeType());
+  return Out;
+}
+
+static void addRecord(std::string &Out, QualType T, unsigned Depth);
+static void addType(std::string &Out, QualType T, unsigned Depth) {
+  Out += T.getCanonicalType().getAsString() + promise(T);
+  if (auto N = T->getNullability())
+    Out += "|null" + std::to_string(int(*N));
+  addRecord(Out, T, Depth);
+  // What a function pointer's own parameters promise.
+  QualType P = T;
+  while (P->isPointerType())
+    P = P->getPointeeType();
+  if (const auto *FT = P->getAs<FunctionProtoType>(); FT && Depth <= 6) {
+    Out += "(*";
+    addType(Out, FT->getReturnType(), Depth + 1);
+    for (QualType A : FT->param_types()) {
+      Out += ",";
+      addType(Out, A, Depth + 1);
+    }
+    Out += ")";
+  }
+}
+static void addRecord(std::string &Out, QualType T, unsigned Depth) {
+  while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+    T = AT->getElementType();
+  if (const auto *ED = T->getAsEnumDecl())
+    if (const EnumDecl *Def = ED->getDefinition()) {
+      Out += "=" + Def->getIntegerType().getCanonicalType().getAsString();
+      for (const EnumConstantDecl *C : Def->enumerators())
+        Out += "," + C->getNameAsString() + "=" +
+               llvm::toString(C->getInitVal(), 10);
+    }
+  const RecordDecl *RD = T->getAsRecordDecl();
+  RD = RD ? RD->getDefinition() : nullptr;
+  if (!RD || Depth > 6)
+    return;
+  Out += "{";
+  // Packing and alignment, however they were asked for.
+  const ASTRecordLayout *L = nullptr;
+  if (!RD->isInvalidDecl()) {
+    L = &RD->getASTContext().getASTRecordLayout(RD);
+    Out += std::to_string(L->getSize().getQuantity()) + "a" +
+           std::to_string(L->getAlignment().getQuantity());
+  }
+  for (const auto *A : RD->specific_attrs<AnnotateAttr>())
+    Out += A->getAnnotation().str();
+  for (const FieldDecl *F : RD->fields()) {
+    Out += F->getNameAsString() + ":";
+    if (L)
+      Out += std::to_string(L->getFieldOffset(F->getFieldIndex())) + ":";
+    if (F->isBitField())
+      Out += "b" + std::to_string(F->getBitWidthValue()) + ":";
+    addType(Out, F->getType(), Depth + 1);
+    for (const auto *A : F->specific_attrs<AnnotateAttr>()) {
+      Out += A->getAnnotation().str();
+      for (const Expr *Arg : A->args()) {
+        Expr::EvalResult R;
+        if (Arg->EvaluateAsInt(R, F->getASTContext()))
+          Out += llvm::toString(R.Val.getInt(), 10) + ",";
+      }
+    }
+    Out += ";";
+  }
+  Out += "}";
+}
+
+std::vector<std::pair<std::string, std::string>>
+pointedStructs(const ValueDecl *VD) {
+  std::vector<std::pair<std::string, std::string>> Out;
+  llvm::SmallPtrSet<const TagDecl *, 8> Seen;
+  // Every struct that can be reached from the symbol's type.
+  std::function<void(QualType, bool)> Add = [&](QualType T, bool ByValue) {
+    while (T->isPointerType() || T->isArrayType()) {
+      ByValue &= !T->isPointerType();
+      T = T->isPointerType() ? T->getPointeeType()
+                             : QualType(T->getPointeeOrArrayElementType(), 0);
+    }
+    if (const auto *FT = T->getAs<FunctionProtoType>()) {
+      Add(FT->getReturnType(), false);
+      for (QualType A : FT->param_types())
+        Add(A, false);
+      return;
+    }
+    const TagDecl *TD = T->getAsTagDecl();
+    TD = TD ? TD->getDefinition() : nullptr;
+    if (!TD || !Seen.insert(TD).second ||
+        VD->getASTContext().getSourceManager().isInSystemHeader(
+            TD->getLocation()))
+      return;
+    if (const auto *RD = dyn_cast<RecordDecl>(TD))
+      for (const FieldDecl *F : RD->fields())
+        Add(F->getType(), true);
+    // The type's own description already has what it holds by value.
+    if (ByValue)
+      return;
+    std::string Name = TD->getNameAsString(), Contents;
+    if (Name.empty() && TD->getTypedefNameForAnonDecl())
+      Name = TD->getTypedefNameForAnonDecl()->getNameAsString();
+    addRecord(Contents, T, 0);
+    if (!Name.empty())
+      Out.push_back({Name, Contents});
+  };
+  if (const auto *FD = dyn_cast<FunctionDecl>(VD)) {
+    Add(FD->getReturnType(), true);
+    for (const ParmVarDecl *P : FD->parameters())
+      Add(P->getType(), true);
+  } else {
+    Add(VD->getType(), true);
+  }
+  return Out;
+}
+
+// Walks the same edges as pointedStructs, but also reports the structs this
+// file cannot see into, and those it reaches only by value: a file that sees
+// one opaque asks every symbol reaching it which definition it was built with.
+std::vector<ReachedTag> reachedTags(const ValueDecl *VD) {
+  std::vector<ReachedTag> Out;
+  llvm::SmallPtrSet<const TagDecl *, 8> Seen;
+  const SourceManager &SM = VD->getASTContext().getSourceManager();
+  std::function<void(QualType)> Add = [&](QualType T) {
+    while (T->isPointerType() || T->isArrayType())
+      T = T->isPointerType() ? T->getPointeeType()
+                             : QualType(T->getPointeeOrArrayElementType(), 0);
+    if (const auto *FT = T->getAs<FunctionProtoType>()) {
+      Add(FT->getReturnType());
+      for (QualType A : FT->param_types())
+        Add(A);
+      return;
+    }
+    const auto *RD = dyn_cast_or_null<RecordDecl>(T->getAsTagDecl());
+    if (!RD || RD->getName().empty() ||
+        !Seen.insert(RD->getCanonicalDecl()).second)
+      return;
+    const RecordDecl *Def = RD->getDefinition();
+    ReachedTag R{RD->getNameAsString(), "", !Def,
+                 SM.isInSystemHeader((Def ? Def : RD)->getLocation())};
+    if (Def)
+      addRecord(R.Contents, T, 0);
+    if (Def && !R.System)
+      for (const FieldDecl *F : Def->fields())
+        Add(F->getType());
+    Out.push_back(std::move(R));
+  };
+  if (const auto *FD = dyn_cast<FunctionDecl>(VD)) {
+    Add(FD->getReturnType());
+    for (const ParmVarDecl *P : FD->parameters())
+      Add(P->getType());
+  } else {
+    Add(VD->getType());
+  }
+  return Out;
+}
+
+std::string signature(const ValueDecl *VD) {
+  std::string Out;
+  const auto *FD = dyn_cast<FunctionDecl>(VD);
+  if (!FD) {
+    addType(Out, VD->getType(), 0);
+  } else {
+    addType(Out, FD->getReturnType(), 0);
+    for (const ParmVarDecl *P : FD->parameters()) {
+      Out += "(";
+      addType(Out, P->getType(), 0);
+      Out += ")";
+    }
+  }
+  // Locks: printed, so the capability expressions count.
+  for (const Attr *A : VD->attrs())
+    switch (A->getKind()) {
+    case attr::GuardedBy:
+    case attr::PtGuardedBy:
+    case attr::RequiresCapability:
+    case attr::AcquireCapability:
+    case attr::ReleaseCapability:
+    case attr::TryAcquireCapability:
+    case attr::AssertCapability:
+    case attr::LocksExcluded:
+    case attr::ReturnsNonNull:
+    // Promises the optimizer believes in the file that uses them (model
+    // audit 2026-11-30: a noreturn, pure or malloc the definition never
+    // made let -O2 drop a check, and freed a pointer twice).
+    case attr::NoReturn:
+    case attr::C11NoReturn:
+    case attr::CXX11NoReturn:
+    case attr::Pure:
+    case attr::Const:
+    case attr::Restrict:
+    case attr::NonNull:
+    case attr::AssumeAligned:
+    case attr::AllocAlign:
+    case attr::AllocSize: {
+      llvm::raw_string_ostream OS(Out);
+      A->printPretty(OS, VD->getASTContext().getPrintingPolicy());
+      break;
+    }
+    default:
+      break;
+    }
+  return Out;
+}
+
+/// Every byte of T is changed only atomically: an '_Atomic' type, or a struct
+/// (atomic_flag) whose fields all are.
+static bool allAtomic(const ASTContext &Ctx, QualType T) {
+  T = Ctx.getBaseElementType(T);
+  if (T->isAtomicType())
+    return true;
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || !RD->getDefinition() || RD->field_empty())
+    return false;
+  return llvm::all_of(RD->getDefinition()->fields(), [&](const FieldDecl *F) {
+    return !F->isBitField() && allAtomic(Ctx, F->getType());
+  });
+}
+
+static bool holdsSyncAt(const ASTContext &Ctx, QualType T, unsigned Depth) {
+  T = Ctx.getBaseElementType(T);
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || Depth > 8)
+    return false;
+  if (RD->hasAttr<CapabilityAttr>())
+    return true;
+  RD = RD->getDefinition();
+  if (!RD)
+    return false;
+  return llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
+    QualType FT = Ctx.getBaseElementType(F->getType());
+    return FT->isAtomicType() || holdsSyncAt(Ctx, FT, Depth + 1);
+  });
+}
+bool holdsSync(const ASTContext &Ctx, QualType T) { return holdsSyncAt(Ctx, T, 0); }
+
+static bool holdsUncheckedAt(const ASTContext &Ctx, QualType T, unsigned Depth) {
+  T = Ctx.getBaseElementType(T);
+  const RecordDecl *RD = T->getAsRecordDecl();
+  if (!RD || Depth > 8 || !(RD = RD->getDefinition()))
+    return false;
+  for (const TagDecl *R : RD->redecls())
+    for (const auto *A : R->specific_attrs<AnnotateAttr>())
+      if (A->getAnnotation() == "safec_nocopy")
+        return true;
+  // A library struct pointing at a struct only the library defines holds
+  // state the library manages (png_image, jpeg_decompress_struct).
+  if (Ctx.getSourceManager().isInSystemHeader(RD->getLocation()) &&
+      llvm::any_of(RD->fields(), [](const FieldDecl *F) {
+        QualType FT = F->getType();
+        return FT->isPointerType() && FT->getPointeeType()->isRecordType() &&
+               FT->getPointeeType()->isIncompleteType();
+      }))
+    return true;
+  return llvm::any_of(RD->fields(), [&](const FieldDecl *F) {
+    QualType FT = Ctx.getBaseElementType(F->getType());
+    return (FT->isAnyPointerType() && pointerKind(FT) == "unchecked") ||
+           holdsUncheckedAt(Ctx, FT, Depth + 1);
+  });
+}
+bool holdsUnchecked(const ASTContext &Ctx, QualType T) {
+  return holdsUncheckedAt(Ctx, T, 0);
+}
+
+bool sharedGlobal(const VarDecl *VD) {
+  // An 'extern' declaration counts too: a library variable declared by hand
+  // ('extern int opterr;') was caught only at link time, and never by
+  // 'safecc -fsyntax-only' (blind thread round 16).
+  if (!VD->hasGlobalStorage() || VD->getTLSKind())
+    return false;
+  // Any declaration may carry the guard: 'extern long later;' used before
+  // 'long later _Guarded_by(lock);' is guarded.
+  for (const VarDecl *R : VD->redecls())
+    if (R->hasAttr<GuardedByAttr>() || R->hasAttr<PtGuardedByAttr>() ||
+        R->getTLSKind())
+      return false;
+  // '__unsafe' on the declaration, Rust's 'static mut': the program promises
+  // one thread changes it while no other runs (settings set before threads
+  // start).
+  for (const VarDecl *R : VD->redecls())
+    for (const auto *A : R->specific_attrs<SuppressAttr>())
+      for (StringRef Id : A->diagnosticIdentifiers())
+        if (Id == "safe-c")
+          return false;
+  QualType T = VD->getASTContext().getBaseElementType(VD->getType());
+  const RecordDecl *RD = T->getAsRecordDecl();
+  return !T.isConstQualified() && !allAtomic(VD->getASTContext(), T) &&
+         !(RD && RD->hasAttr<CapabilityAttr>());
+}
+
+llvm::StringRef pointerKind(QualType T) {
+  while (const ArrayType *AT = T->getAsArrayTypeUnsafe())
+    T = AT->getElementType();
+  // Walk this pointer's own sugar (typedefs, bounds and nullability
+  // attributes), never into its pointee.
+  for (const Type *Cur = T.getTypePtr();;) {
+    if (const auto *AT = dyn_cast<AttributedType>(Cur)) {
+      if (const auto *A = dyn_cast_or_null<AnnotateTypeAttr>(AT->getAttr()))
+        if (A->getAnnotation().starts_with("safec_"))
+          return A->getAnnotation().drop_front(6);
+      Cur = AT->getModifiedType().getTypePtr();
+      continue;
+    }
+    QualType Next = Cur->getLocallyUnqualifiedSingleStepDesugaredType();
+    if (Next.getTypePtr() == Cur)
+      return "";
+    Cur = Next.getTypePtr();
+  }
+}
+
+const VarDecl *rootVar(const Expr *E) {
+  while (true) {
+    E = peel(E);
+    if (const auto *ME = dyn_cast<MemberExpr>(E))
+      E = ME->getBase();
+    else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E))
+      E = ASE->getBase();
+    else if (const auto *UO = dyn_cast<UnaryOperator>(E);
+             UO && (UO->getOpcode() == UO_Deref || UO->getOpcode() == UO_AddrOf))
+      E = UO->getSubExpr();
+    else
+      break;
+  }
+  const auto *DRE = dyn_cast<DeclRefExpr>(E);
+  const auto *VD = DRE ? dyn_cast<VarDecl>(DRE->getDecl()) : nullptr;
+  return VD && !VD->hasGlobalStorage() ? VD : nullptr;
+}
+
+bool sameStructWritten(const RecordDecl *A, const RecordDecl *B) {
+  A = A->getDefinition();
+  B = B->getDefinition();
+  if (!A || !B || A->isUnion() != B->isUnion())
+    return false;
+  PrintingPolicy PP(A->getASTContext().getLangOpts());
+  auto FA = A->field_begin(), FB = B->field_begin();
+  for (; FA != A->field_end() && FB != B->field_end(); ++FA, ++FB)
+    if (FA->getName() != FB->getName() ||
+        FA->getType().getAsString(PP) != FB->getType().getAsString(PP) ||
+        FA->isBitField() != FB->isBitField() ||
+        (FA->isBitField() &&
+         FA->getBitWidthValue() != FB->getBitWidthValue()))
+      return false;
+  return FA == A->field_end() && FB == B->field_end();
+}
+
+llvm::StringRef libName(llvm::StringRef N) {
+  if (N.consume_front("__builtin_"))
+    N.consume_front("___");
+  N.consume_back("_chk");
+  return N;
+}
+
+/// The C library functions Safe C has a rule for; any other library function
+/// that takes or returns a pointer needs one from its header or a types file,
+/// or is rejected. Every one that returns a pointer is classed for threads too
+/// (the blind thread attack found each gap here, rounds 8-11):
+///  - Owner, ZeroedOwner, Reallocs: fresh memory the caller owns.
+///  - InsideFirst/InsideSecond: a borrow of that argument. The copies return
+///    their writable destination; the searches (memchr, strchr, strrchr,
+///    strstr, strpbrk, bsearch) are typed const when the searched text is
+///    (SemaChecking.cpp, constSafeCSearchResult), and one inside a
+///    '_Thread_local' stays the thread's (never '_Static').
+///  - EndOut: strtol's end pointer, which may not point into const text.
+///  - Static: errno's address, each thread's own ('ThreadLocal').
+///  - UntilNextCall: library storage; getenv, setlocale and strerror are typed
+///    const; localtime, gmtime, ctime and asctime are banned outright.
+/// A new entry that returns a pointer says which of these it is.
+/// errno is '(*f())' for one of these: the address of each thread's own.
+bool errnoFunction(StringRef N) {
+  return llvm::is_contained({"__error", "__errno_location", "___errno"}, N);
+}
+
+Lib libraryContract(StringRef N) {
+  N = libName(N);
+  if (errnoFunction(N))
+    return Lib::Static;
+  return llvm::StringSwitch<Lib>(N)
+      .Cases({"free", "fclose", "pclose", "closedir"}, Lib::Frees)
+      .Case("realloc", Lib::Reallocs)
+      .Cases({"qsort", "signal", "atexit"}, Lib::Callback)
+      .Cases({"bsearch", "localtime_r", "gmtime_r"}, Lib::InsideSecond)
+      .Cases({"strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof",
+              "strtold"},
+             Lib::EndOut)
+      .Case("asprintf", Lib::OwnerOut)
+      .Cases({"malloc", "strdup", "strndup", "fopen", "fdopen", "popen", "opendir", "tmpfile",
+              "realpath"},
+             Lib::Owner)
+      .Case("calloc", Lib::ZeroedOwner)
+      .Cases({"memset", "memcpy", "memmove", "memchr", "strchr", "strrchr",
+              "strstr", "strpbrk", "strncpy", "strcpy", "strcat", "strncat",
+              "fgets", "getcwd", "wmemcpy", "wmemmove", "wmemset"},
+             Lib::InsideFirst)
+      .Cases({"abort", "exit", "_exit", "__assert_rtn", "__assert_fail"}, Lib::Stops)
+      .Cases({"strerror", "getenv", "localtime", "gmtime", "ctime", "asctime",
+              "readdir", "setlocale"},
+             Lib::UntilNextCall)
+      .Cases({"printf", "fprintf", "dprintf", "snprintf", "sprintf", "puts",
+              "fputs", "fputc", "putc", "perror", "fread", "fwrite", "fflush",
+              "fseek", "ftell", "rewind", "feof", "ferror", "clearerr", "fileno",
+              "fgetc", "getc", "ungetc", "sscanf", "scanf", "fscanf"},
+             Lib::Reads)
+      .Cases({"read", "write", "pread", "pwrite", "open", "close", "unlink",
+              "remove", "rename", "mkdir", "rmdir", "access", "stat", "fstat",
+              "lstat", "bind", "connect", "accept", "listen", "setsockopt",
+              "getsockopt", "send", "recv", "sendto", "recvfrom", "select",
+              "poll", "pipe", "waitpid", "system", "strcoll", "mkstemp",
+              "getlogin_r", "ttyname_r", "ptsname_r", "mblen", "mbtowc", "wctomb",
+              "mbstowcs", "wcstombs", "fgetpos", "fsetpos", "frexp", "wmemcmp"},
+             Lib::Reads)
+      .Cases({"strlen", "strnlen", "strcmp", "strncmp", "strcasecmp",
+              "strncasecmp", "memcmp", "strcspn", "strspn", "strlcpy", "strlcat",
+              "bzero", "atoi", "atol", "atof", "time", "clock_gettime",
+              "setenv", "unsetenv", "gettimeofday", "mktime", "timegm", "strftime", "pthread_mutex_lock",
+              "pthread_mutex_unlock", "pthread_mutex_trylock", "sigemptyset",
+              "sigfillset", "sigaddset"},
+             Lib::Reads)
+      .Default(Lib::None);
+}
+
+bool returnsOwner(const FunctionDecl *F) {
+  if (!F)
+    return false;
+  for (const FunctionDecl *D : F->redecls()) {
+    if (pointerKind(D->getReturnType()) == "owned")
+      return true;
+    for (const auto *A : D->specific_attrs<RestrictAttr>())
+      if (A->getDeallocator())
+        return true;
+    for (const auto *A : D->specific_attrs<OwnershipAttr>())
+      if (A->getOwnKind() == OwnershipAttr::Returns)
+        return true;
+  }
+  // The table is for the C library only: a program's own 'malloc' is its own.
+  SourceManager &SM = F->getASTContext().getSourceManager();
+  if (!F->getBuiltinID() && !SM.isInSystemHeader(F->getLocation()))
+    return false;
+  Lib K = libraryContract(F->getName());
+  return K == Lib::Owner || K == Lib::ZeroedOwner || K == Lib::Reallocs;
+}
+
+} // namespace clang::safec

@@ -4248,6 +4248,10 @@ static void
 checkNullabilityConsistency(Sema &S, SimplePointerKind pointerKind,
                             SourceLocation pointerLoc,
                             SourceLocation pointerEndLoc = SourceLocation()) {
+  // Under Safe C an unmarked pointer is _Nonnull, so there is no missing
+  // nullability to complain about (assume_nonnull headers warned on T **).
+  if (S.getLangOpts().SafeC)
+    return;
   // Determine which file we're performing consistency checking for.
   FileID file = getNullabilityCompletenessCheckFileID(S, pointerLoc);
   if (file.isInvalid())
@@ -4583,12 +4587,32 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
         break;
 
       case PointerDeclaratorKind::SingleLevelPointer:
-        // Infer _Nonnull if we are in an assumes-nonnull region.
-        if (inAssumeNonNullRegion) {
-          complainAboutInferringWithinChunk = wrappingKind;
-          inferNullability = NullabilityKind::NonNull;
-          inferNullabilityCS = (context == DeclaratorContext::ObjCParameter ||
-                                context == DeclaratorContext::ObjCResult);
+        // Infer nullability from `#pragma clang assume_nonnull` or
+        // -fnullability-default. The pragma takes precedence and also applies
+        // in system headers; -fnullability-default is ignored there to avoid
+        // false positives in library code (e.g. std::chrono, vsnprintf).
+        if (inAssumeNonNullRegion ||
+            (!S.getSourceManager().isInSystemHeader(D.getBeginLoc()) &&
+             S.getLangOpts().getNullabilityDefault() !=
+                 NullabilityKind::Unspecified)) {
+          if (inAssumeNonNullRegion) {
+            // Only the pragma complains about inferring within an array or
+            // reference chunk. Under -fnullability-default, the fix-it would
+            // suggest _Nonnull at a nested type position where it doesn't
+            // belong.
+            complainAboutInferringWithinChunk = wrappingKind;
+            inferNullability = NullabilityKind::NonNull;
+            inferNullabilityCS =
+                (context == DeclaratorContext::ObjCParameter ||
+                 context == DeclaratorContext::ObjCResult);
+          } else if (S.getLangOpts().getNullabilityDefault() ==
+                     NullabilityKind::Nullable) {
+            // Tag as Unspecified rather than Nullable so the flow analysis
+            // can tell an explicit _Nullable from the default.
+            inferNullability = NullabilityKind::Unspecified;
+          } else {
+            complainAboutMissingNullability = CAMN_No;
+          }
         }
         break;
 
@@ -4620,6 +4644,19 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
             }
           }
         }
+        // Apply the same default to multi-level pointers (T**) without CF
+        // attributes as to single-level ones, so the flow analysis doesn't
+        // treat them as explicitly _Nullable.
+        if (!inferNullability && !inAssumeNonNullRegion &&
+            !S.getSourceManager().isInSystemHeader(D.getBeginLoc()) &&
+            S.getLangOpts().getNullabilityDefault() !=
+                NullabilityKind::Unspecified) {
+          if (S.getLangOpts().getNullabilityDefault() ==
+              NullabilityKind::Nullable)
+            inferNullability = NullabilityKind::Unspecified;
+          else
+            complainAboutMissingNullability = CAMN_No;
+        }
         break;
       }
       break;
@@ -4648,7 +4685,31 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
     case DeclaratorContext::FunctionalCast:
     case DeclaratorContext::RequiresExpr:
     case DeclaratorContext::Association:
-      // Don't infer in these contexts.
+      // Don't infer nullability in these contexts (locals, template
+      // arguments, casts, etc.). With -fnullability-safety and
+      // -fnullability-default=nullable, tag single-level pointers as
+      // Unspecified so the flow analysis can track them, without firing the
+      // "pointer is missing a nullability type specifier" warning.
+      if (S.getLangOpts().NullabilitySafety &&
+          S.getLangOpts().getNullabilityDefault() ==
+              NullabilityKind::Nullable) {
+        auto wrappingKind = PointerWrappingDeclaratorKind::None;
+        switch (classifyPointerDeclarator(S, T, D, wrappingKind)) {
+        case PointerDeclaratorKind::NonPointer:
+        case PointerDeclaratorKind::MultiLevelPointer:
+        case PointerDeclaratorKind::CFErrorRefPointer:
+        case PointerDeclaratorKind::NSErrorPointerPointer:
+          break;
+
+        case PointerDeclaratorKind::SingleLevelPointer:
+        case PointerDeclaratorKind::MaybePointerToCFRef:
+          if (!inAssumeNonNullRegion &&
+              !S.getSourceManager().isInSystemHeader(D.getBeginLoc())) {
+            inferNullability = NullabilityKind::Unspecified;
+          }
+          break;
+        }
+      }
       break;
     }
   }
@@ -4736,7 +4797,20 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
   // If the type itself could have nullability but does not, infer pointer
   // nullability and perform consistency checking.
   if (S.CodeSynthesisContexts.empty()) {
-    if (shouldHaveNullability(T) && !T->getNullability()) {
+    // Never infer nullability on a conversion operator (operator T*()). Its
+    // return type is the conversion-type-id, which is parsed separately into
+    // ReturnTypeInfo. Inferring here would add an AttributedType to the
+    // declarator's return-type chunk but not to ReturnTypeInfo, so the two
+    // TypeLocs would differ in size and GetTypeSourceInfoForDeclarator's
+    // memcpy would trip `TL.getFullDataSize() == CurrTL.getFullDataSize()`
+    // (or silently copy mismatched data without assertions). It would also
+    // change the operator's type and break overload resolution. This applies
+    // in every mode: upstream hits the same assertion on `operator T*()`
+    // inside an assume_nonnull region.
+    bool skipConversionFunction =
+        D.getName().getKind() == UnqualifiedIdKind::IK_ConversionFunctionId;
+    if (!skipConversionFunction && shouldHaveNullability(T) &&
+        !T->getNullability()) {
       if (isVaList(T)) {
         // Record that we've seen a pointer, but do nothing else.
         if (NumPointersRemaining > 0)
@@ -7571,6 +7645,17 @@ static bool CheckNullabilityTypeSpecifier(
   if (!Implicit)
     recordNullabilitySeen(S, NullabilityLoc);
 
+  // Safe C: nullability is checked on its own, so `_Nullable __counted_by(n)`
+  // means "null, or n elements" (__counted_by_or_null); one spelling per idea.
+  if (S.getLangOpts().SafeC && Nullability == NullabilityKind::Nullable)
+    if (const auto *CAT = dyn_cast<CountAttributedType>(QT.getTypePtr());
+        CAT && !CAT->isOrNull())
+      QT = S.Context.getQualifiedType(
+          S.Context.getCountAttributedType(
+              CAT->desugar(), CAT->getCountExpr(), CAT->isCountInBytes(),
+              /*OrNull=*/true, CAT->getCoupledDecls()),
+          QT.getLocalQualifiers());
+
   // Check for existing nullability attributes on the type.
   QualType Desugared = QT;
   while (auto *Attributed = dyn_cast<AttributedType>(Desugared.getTypePtr())) {
@@ -9985,6 +10070,44 @@ static void processTypeAttrs(TypeProcessingState &state, QualType &type,
     if (attr.isInvalid())
       continue;
 
+    // Safe C: only type attributes it has rules for.
+    if (Sema &S = state.getSema();
+        S.getLangOpts().SafeC && !S.getLangOpts().CPlusPlus &&
+        attr.isTypeAttr() && attr.getKind() != ParsedAttr::UnknownAttribute &&
+        !S.getSourceManager().isInSystemHeader(
+            S.getSourceManager().getSpellingLoc(attr.getLoc())))
+      switch (attr.getKind()) {
+      case ParsedAttr::AT_PtrBidiIndexable:
+      case ParsedAttr::AT_PtrIndexable:
+      case ParsedAttr::AT_PtrSingle:
+      case ParsedAttr::AT_PtrUnsafeIndexable:
+      case ParsedAttr::AT_PtrTerminatedBy:
+      case ParsedAttr::AT_PtrEndedBy:
+      case ParsedAttr::AT_CountedBy:
+      case ParsedAttr::AT_CountedByOrNull:
+      case ParsedAttr::AT_SizedBy:
+      case ParsedAttr::AT_SizedByOrNull:
+      case ParsedAttr::AT_TypeNonNull:
+      case ParsedAttr::AT_TypeNullable:
+      case ParsedAttr::AT_TypeNullableResult:
+      case ParsedAttr::AT_TypeNullUnspecified:
+      case ParsedAttr::AT_AnnotateType:
+      case ParsedAttr::AT_LifetimeBound:
+      case ParsedAttr::AT_NoEscape:
+      case ParsedAttr::AT_VectorSize:
+      case ParsedAttr::AT_ExtVectorType:
+      case ParsedAttr::AT_NoReturn:
+      case ParsedAttr::AT_MayAlias:
+      case ParsedAttr::AT_Mode:
+      case ParsedAttr::AT_CDecl:
+      case ParsedAttr::AT_NoThrow:
+        break;
+      default:
+        S.SafeCDiag(attr.getLoc(), "attr-not-in-safe-c")
+            << attr.getAttrName()->getName();
+        break;
+      }
+
     if (attr.isStandardAttributeSyntax() || attr.isRegularKeywordAttribute()) {
       // [[gnu::...]] attributes are treated as declaration attributes, so may
       // not appertain to a DeclaratorChunk. If we handle them as type
@@ -11353,6 +11476,10 @@ public:
 QualType Sema::BuildCountAttributedType(QualType PointerTy, Expr *CountExpr,
                                         bool CountInBytes, bool OrNull,
                                         bool ScopeCheck) {
+  // Safe C: on a _Nullable pointer, a count means "null, or that many".
+  if (getLangOpts().SafeC && !OrNull &&
+      PointerTy->getNullability() == NullabilityKind::Nullable)
+    OrNull = true;
 
   llvm::SmallVector<TypeCoupledDeclRefInfo, 1> Decls;
   ExprResult R = CountArgChecker(*this, Decls, CountInBytes, OrNull, ScopeCheck,
@@ -11398,7 +11525,8 @@ QualType DropAutoNullTerminated(ASTContext &Ctx, QualType T) {
     }
     QualType EquivalentTy =
         DropPtrAutoNullTerminatedAttr(AT->getEquivalentType());
-    return Ctx.getAttributedType(AT->getAttrKind(), ModifiedTy, EquivalentTy);
+    return Ctx.getAttributedType(AT->getAttrKind(), ModifiedTy, EquivalentTy,
+                                 AT->getAttr());
   };
 
   return DropPtrAutoNullTerminatedAttr(T);
@@ -11486,6 +11614,9 @@ QualType Sema::BuildCountAttributedArrayOrPointerType(QualType WrappedTy,
                                                       bool CountInBytes,
                                                       bool OrNull) {
   assert(WrappedTy->isIncompleteArrayType() || WrappedTy->isPointerType());
+  if (getLangOpts().SafeC && !OrNull &&
+      WrappedTy->getNullability() == NullabilityKind::Nullable)
+    OrNull = true;
 
   llvm::SmallVector<TypeCoupledDeclRefInfo, 1> Decls;
   BuildTypeCoupledDecls(CountExpr, Decls);

@@ -1255,10 +1255,13 @@ static ExprResult LookupMemberExpr(Sema &S, LookupResult &R,
   // the C equivalence "a->b === (*a).b" is ObjC property accesses,
   // and those never use arrows, so this is unaffected.
   if (IsArrow) {
-    if (const PointerType *Ptr = BaseType->getAs<PointerType>())
+    if (const PointerType *Ptr = BaseType->getAs<PointerType>()) {
+      if (S.getLangOpts().SafeC && Ptr->isUnsafeIndexable())
+        S.Diag(OpLoc, diag::warn_safe_c_escape)
+            << "'->' on an '__unsafe_indexable' pointer";
       BaseType = Ptr->getPointeeType();
-    else if (const ObjCObjectPointerType *Ptr =
-                 BaseType->getAs<ObjCObjectPointerType>())
+    } else if (const ObjCObjectPointerType *Ptr =
+                   BaseType->getAs<ObjCObjectPointerType>())
       BaseType = Ptr->getPointeeType();
     else if (BaseType->isFunctionType())
       goto fail;
@@ -1860,11 +1863,29 @@ ExprResult Sema::InstantiateDeclRefField(Expr *BaseExpr, bool IsArrow,
 }
 /* TO_UPSTREAM(BoundsSafety) OFF */
 
+/// Safe C: whether values of \p T contain no pointers at any depth.
+static bool safeCIsPointerFree(ASTContext &Ctx, QualType T) {
+  return Sema::isSafeCPlainData(Ctx, T, /*VoidIsPlain=*/true);
+}
+
 ExprResult
 Sema::BuildFieldReferenceExpr(Expr *BaseExpr, bool IsArrow,
                               SourceLocation OpLoc, const CXXScopeSpec &SS,
                               FieldDecl *Field, DeclAccessPair FoundDecl,
                               const DeclarationNameInfo &MemberNameInfo) {
+  // Safe C: a union whose members differ in type lets one member's bytes be
+  // read as another's; if the member read holds pointers, that forges one.
+  // (Also with _Tagged_by: following the tag through copies, aliases and
+  // initializers was where eleven of the third blind attack's holes were.)
+  if (getLangOpts().SafeC && !getLangOpts().CPlusPlus &&
+      Field->getParent()->isUnion() &&
+      !safeCIsPointerFree(Context, Field->getType())) {
+    for (const FieldDecl *Other : Field->getParent()->fields())
+      if (!Context.hasSameType(Other->getType(), Field->getType())) {
+        Diag(MemberNameInfo.getLoc(), diag::warn_safe_c_union_pointer) << Field;
+        break;
+      }
+  }
   // x.a is an l-value if 'a' has a reference type. Otherwise:
   // x.a is an l-value/x-value/pr-value if the base is (and note
   //   that *x is always an l-value), except that if the base isn't

@@ -70,6 +70,8 @@ add_llvm_component_library(LLVMScalarOpts
   RewriteStatepointsForGC.cpp
   SCCP.cpp
   SROA.cpp
+  SafeCIndexChecks.cpp
+  SafeCOverlapFold.cpp
   Scalar.cpp
   Scalarizer.cpp
   ScalarizeMaskedMemIntrin.cpp

@@ -772,6 +772,10 @@ unsigned Parser::ParseClangAttributeArgs(
     ParseTypeTagForDatatypeAttribute(*AttrName, AttrNameLoc, Attrs, EndLoc,
                                      ScopeName, ScopeLoc, Form);
     break;
+  case ParsedAttr::AT_LifetimeContract:
+    ParseLifetimeContractAttribute(*AttrName, AttrNameLoc, Attrs, EndLoc,
+                                   ScopeName, ScopeLoc, Form);
+    break;
 
   case ParsedAttr::AT_CXXAssume:
     ParseCXXAssumeAttributeArg(Attrs, AttrName, AttrNameLoc, ScopeName,
@@ -1733,6 +1737,59 @@ void Parser::ParseObjCBridgeRelatedAttribute(
                SourceRange(ObjCBridgeRelatedLoc, T.getCloseLocation()),
                AttributeScopeInfo(ScopeName, ScopeLoc), RelatedClass,
                ClassMethod, InstanceMethod, Form);
+}
+
+void Parser::ParseLifetimeContractAttribute(
+    IdentifierInfo &AttrName, SourceLocation AttrNameLoc,
+    ParsedAttributes &Attrs, SourceLocation *EndLoc, IdentifierInfo *ScopeName,
+    SourceLocation ScopeLoc, ParsedAttr::Form Form) {
+  BalancedDelimiterTracker T(*this, tok::l_paren);
+  if (T.consumeOpen()) {
+    Diag(Tok, diag::err_expected) << tok::l_paren;
+    return;
+  }
+  // `return` and `this` are keywords; they are kept as identifiers so the
+  // attribute stores a flat list of names.
+  auto Name = [&]() -> IdentifierLoc * {
+    IdentifierInfo *II = nullptr;
+    if (Tok.is(tok::identifier))
+      II = Tok.getIdentifierInfo();
+    else if (Tok.is(tok::kw_return))
+      II = PP.getIdentifierInfo("return");
+    else if (Tok.is(tok::kw_this))
+      II = PP.getIdentifierInfo("this");
+    if (!II)
+      return nullptr;
+    auto *Loc = new (Actions.Context) IdentifierLoc(Tok.getLocation(), II);
+    ConsumeAnyToken();
+    return Loc;
+  };
+  SmallVector<ArgsUnion, 8> Args;
+  while (true) {
+    IdentifierLoc *Target = Name();
+    if (!Target || !TryConsumeToken(tok::equal)) {
+      Diag(Tok, diag::err_lifetimes_expected_binding);
+      T.skipToEnd();
+      return;
+    }
+    IdentifierLoc *Source = Name();
+    if (!Source) {
+      Diag(Tok, diag::err_lifetimes_expected_binding);
+      T.skipToEnd();
+      return;
+    }
+    Args.push_back(Target);
+    Args.push_back(Source);
+    if (!TryConsumeToken(tok::comma))
+      break;
+  }
+  if (T.consumeClose())
+    return;
+  if (EndLoc)
+    *EndLoc = T.getCloseLocation();
+  Attrs.addNew(&AttrName, SourceRange(AttrNameLoc, T.getCloseLocation()),
+               AttributeScopeInfo(ScopeName, ScopeLoc), Args.data(),
+               Args.size(), Form);
 }
 
 void Parser::ParseSwiftNewTypeAttribute(
@@ -6510,6 +6567,17 @@ void Parser::ParseTypeQualifierListOpt(
     unsigned DiagID = 0;
     SourceLocation Loc = Tok.getLocation();
 
+    // Safe C: a pointer kind ([[clang::annotate_type]], from safec.h) may
+    // follow other qualifiers, so `T *_Nullable _Owned` and
+    // `T *_Owned _Nullable` both work.
+    if (getLangOpts().SafeC && (AttrReqs & AR_CXX11AttributesParsed) &&
+        isAllowedCXX11AttributeSpecifier()) {
+      ParsedAttributes Attrs(AttrFactory);
+      ParseCXX11Attributes(Attrs);
+      DS.takeAttributesAppendingingFrom(Attrs);
+      continue;
+    }
+
     switch (Tok.getKind()) {
     case tok::code_completion:
       cutOffParsing();
@@ -8584,21 +8652,26 @@ TypeResult Parser::ParseTypeFromString(StringRef TypeStr, StringRef Context,
         llvm::MemoryBuffer::getMemBufferCopy(TypeStr, Context), SrcMgr::C_User,
         0, 0, IncludeLoc);
 
-    // Form a new lexer that references the buffer.
-    Lexer L(FID, SourceMgr.getBufferOrFake(FID), PP);
-    L.setParsingPreprocessorDirective(true);
-    L.setIsPragmaLexer(true);
+    // Lex it raw. A lexer bound to the preprocessor expands a macro as it
+    // lexes it, which queues the expansion behind the tokens collected here:
+    // 'T *OWNED' (OWNED defined as '[[...]]') parsed as 'T *' and then stray
+    // tokens. Macros expand in order when the tokens are read back below.
+    llvm::MemoryBufferRef Buf = SourceMgr.getBufferOrFake(FID);
+    Lexer L(SourceMgr.getLocForStartOfFile(FID), PP.getLangOpts(),
+            Buf.getBufferStart(), Buf.getBufferStart(), Buf.getBufferEnd());
 
     // Lex the tokens from that buffer.
     Token Tok;
     do {
-      L.Lex(Tok);
+      L.LexFromRawLexer(Tok);
+      if (Tok.is(tok::raw_identifier))
+        PP.LookUpIdentifierInfo(Tok);
       Tokens.push_back(Tok);
-    } while (Tok.isNot(tok::eod));
+    } while (Tok.isNot(tok::eof));
   }
 
-  // Replace the "eod" token with an "eof" token identifying the end of
-  // the provided string.
+  // Replace the final "eof" token with one identifying the end of the
+  // provided string.
   Token &EndToken = Tokens.back();
   EndToken.startToken();
   EndToken.setKind(tok::eof);

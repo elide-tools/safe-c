@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "SemaSafeCXX.h"
 #include "TypeLocBuilder.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
@@ -384,6 +385,31 @@ Sema::ActOnParamDefaultArgument(Decl *param, SourceLocation EqualLoc,
   CheckDefaultArgumentVisitor DefaultArgChecker(*this, DefaultArg);
   if (DefaultArgChecker.Visit(DefaultArg))
     return ActOnParamDefaultArgumentError(param, EqualLoc, DefaultArg);
+
+  // Warn when a _Nonnull parameter has a nullable default argument.
+  if (getLangOpts().NullabilitySafety && Param->getType()->isPointerType()) {
+    auto ParamNullability = Param->getType()->getNullability();
+    if (ParamNullability && *ParamNullability == NullabilityKind::NonNull) {
+      Expr *Arg = DefaultArg->IgnoreParenImpCasts();
+      bool IsNullable = Arg->isNullPointerConstant(
+          Context, Expr::NPC_ValueDependentIsNotNull);
+      if (!IsNullable) {
+        if (const auto *CE = dyn_cast<CallExpr>(Arg->IgnoreParenCasts())) {
+          auto RetNullability = CE->getType()->getNullability();
+          IsNullable =
+              RetNullability && *RetNullability == NullabilityKind::Nullable;
+        }
+      }
+      if (IsNullable) {
+        Diag(Arg->getExprLoc(), diag::warn_nullability_safety_default_arg)
+            << Param;
+        Diag(Arg->getExprLoc(), diag::note_nullable_default_arg_fix);
+      }
+    }
+  }
+
+  if (getLangOpts().SafeCXX)
+    SafeCXXCheckDefaultArg(*this, DefaultArg);
 
   SetParamDefaultArgument(Param, DefaultArg, EqualLoc);
 }
@@ -4265,6 +4291,33 @@ void Sema::ActOnFinishCXXInClassMemberInitializer(Decl *D,
   }
 
   FD->setInClassInitializer(InitExpr.get());
+  // Parsed after the class is complete, so checked here rather than with it.
+  if (getLangOpts().SafeCXX && InitExpr.get())
+    SafeCXXCheckFieldInit(*this, FD, InitExpr.get());
+
+  // Warn when a _Nonnull field is initialized with null.
+  if (getLangOpts().NullabilitySafety && FD->getType()->isPointerType()) {
+    auto Nullability = FD->getType()->getNullability();
+    if (Nullability && *Nullability == NullabilityKind::NonNull) {
+      Expr *Init = InitExpr.get()->IgnoreParenImpCasts();
+      if (Init->isNullPointerConstant(Context,
+                                      Expr::NPC_ValueDependentIsNotNull)) {
+        Diag(Init->getExprLoc(), diag::warn_nullability_safety_field_init)
+            << FD;
+        Diag(Init->getExprLoc(), diag::note_nullable_field_init_fix);
+      } else {
+        const Expr *Unwrapped = Init->IgnoreParenCasts();
+        if (const auto *CE = dyn_cast<CallExpr>(Unwrapped)) {
+          auto RetNullability = CE->getType()->getNullability();
+          if (RetNullability && *RetNullability == NullabilityKind::Nullable) {
+            Diag(Init->getExprLoc(), diag::warn_nullability_safety_field_init)
+                << FD;
+            Diag(Init->getExprLoc(), diag::note_nullable_field_init_fix);
+          }
+        }
+      }
+    }
+  }
 }
 
 /// Find the direct and/or virtual base specifiers that
@@ -7055,6 +7108,9 @@ ReportOverrides(Sema &S, unsigned DiagID, const CXXMethodDecl *MD,
 void Sema::CheckCompletedCXXClass(Scope *S, CXXRecordDecl *Record) {
   if (!Record)
     return;
+
+  if (getLangOpts().SafeCXX && !Record->isDependentContext())
+    SafeCXXCheckRecord(*this, Record);
 
   if (Record->isAbstract() && !Record->isInvalidDecl()) {
     AbstractUsageInfo Info(*this, Record);
@@ -14390,6 +14446,8 @@ void Sema::DefineImplicitDefaultConstructor(SourceLocation CurrentLocation,
   // The synthesized body applies the class's NSDMIs and never reaches the
   // normal IssueWarnings path, so run lifetime safety on it here.
   AnalysisWarnings.IssueWarningsForImplicitFunction(Constructor);
+  if (getLangOpts().SafeCXX)
+    SafeCXXCheckImplicitCtor(*this, Constructor, CurrentLocation);
 }
 
 void Sema::ActOnFinishDelayedMemberInitializers(Decl *D) {
@@ -14575,6 +14633,8 @@ void Sema::DefineInheritingConstructor(SourceLocation CurrentLocation,
   // The synthesized body applies the class's NSDMIs and never reaches the
   // normal IssueWarnings path, so run lifetime safety on it here.
   AnalysisWarnings.IssueWarningsForImplicitFunction(Constructor);
+  if (getLangOpts().SafeCXX)
+    SafeCXXCheckImplicitCtor(*this, Constructor, CurrentLocation);
 }
 
 CXXDestructorDecl *Sema::DeclareImplicitDestructor(CXXRecordDecl *ClassDecl) {
@@ -18706,6 +18766,9 @@ void Sema::SetDeclDefaulted(Decl *Dcl, SourceLocation DefaultLoc) {
         << getLangOpts().CPlusPlus20;
     return;
   }
+
+  if (getLangOpts().SafeCXX)
+    SafeCXXCheckDefaulted(*this, FD, DefaultLoc);
 
   // Reject if this can't possibly be a defaultable function.
   FunctionDecl::DefaultedFunctionKind DefKind = FD->getDefaultedFunctionKind();

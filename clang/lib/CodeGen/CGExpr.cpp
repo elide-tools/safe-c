@@ -58,6 +58,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/xxhash.h"
+#include "llvm/Transforms/Scalar/SafeCOverlapFold.h"
 #include "llvm/Transforms/Utils/SanitizerStats.h"
 
 #include <numeric>
@@ -81,6 +82,14 @@ llvm::cl::opt<bool> ClBoundsSafetySoftTrapPreserveAllCC(
     llvm::cl::desc("Use preserve_all calling convention for -fbounds-safety "
                    "soft trap function calls on x86_64 and arm64"));
 // TO_UPSTREAM(BoundsSafety) OFF
+
+// Safe C: a failed check calls __safec_panic (safec.h) with where and why, as
+// a Rust panic prints them, instead of a bare trap instruction. It never
+// returns, so this is still a trap, unlike the soft traps -fsafe-c forbids.
+llvm::cl::opt<bool> ClSafeCPanic(
+    "safec-panic-messages", llvm::cl::init(true), llvm::cl::Optional,
+    llvm::cl::desc("Under -fsafe-c, a failed run-time check prints where and "
+                   "why before it stops; false gives a bare trap"));
 
 } // namespace clang
 
@@ -1735,8 +1744,13 @@ void CodeGenFunction::EmitFlexibleArrayCountCheck(
     // get the element count by dividing the byte count with the element type
     // size.
     if (llvm::Value *divisor = getPtrSubDivisor(*this, ElemTy)) {
+      // Under Safe C the room after a cast need not be a whole number of
+      // elements; an exact sdiv would make the count poison.
       PointerDerivedCount =
-          Builder.CreateExactSDiv(diffInChars, divisor, "flex.avail.count.div");
+          getLangOpts().SafeC || getLangOpts().SafeCXX
+              ? Builder.CreateSDiv(diffInChars, divisor, "flex.avail.count.div")
+              : Builder.CreateExactSDiv(diffInChars, divisor,
+                                        "flex.avail.count.div");
     }
     assert(PointerDerivedCount->getType() == IntPtrTy);
     // It's safe to zero extend the count because we previously ensured `Count
@@ -1754,11 +1768,25 @@ void CodeGenFunction::EmitFlexibleArrayCountCheck(
     EmitBlock(NullBB);
 }
 
+/// Safe C: an `__unsafe _No_bounds_checks` function is compiled without
+/// run-time bounds checks; its author has audited every access (Sema rejects
+/// the attribute on a function that is not `__unsafe`).
+static bool safeCNoBoundsChecks(const Decl *D) {
+  const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
+  if (!FD)
+    return false;
+  return llvm::any_of(FD->specific_attrs<AnnotateAttr>(), [](const AnnotateAttr *A) {
+    return A->getAnnotation() == "safec_no_bounds_checks";
+  });
+}
+
 void CodeGenFunction::EmitBoundsSafetyTrapCheck(const Expr *Cond,
                                              BoundsSafetyTrapKind kind) {
   auto OptRemark = GetBoundsSafetyOptRemarkForTrap(kind);
   assert(BoundsSafetyOptRemarkScope::InScope(this, OptRemark));
   llvm::Value *CondVal = EvaluateExprAsBool(Cond);
+  if (safeCNoBoundsChecks(CurFuncDecl))
+    return; // evaluated for its bindings, not checked
 
   // The result of `EvaluateExprAsBool()` might be a phi instruction
   // which is not created via `Builder` which means BoundsSafetyOptRemarkScope
@@ -2094,8 +2122,15 @@ static Address EmitPointerWithAlignment(const Expr *E, LValueBaseInfo *BaseInfo,
   }
 
   // Pointer arithmetic: pointer +/- index.
+  /*TO_UPSTREAM(BoundsSafety) ON*/
+  // Not for a pointer with bounds: this path computes the address only, and
+  // '(p + k)->f' then had no range check (blind round 7, Safe C 2026-11-30).
+  // The wide-pointer path below keeps the bounds.
+  const auto *ArithPT = E->getType()->getAs<PointerType>();
+  bool WideArith = ArithPT && !ArithPT->hasRawPointerLayout();
+  /*TO_UPSTREAM(BoundsSafety) OFF*/
   if (auto *BO = dyn_cast<BinaryOperator>(E)) {
-    if (BO->isAdditiveOp())
+    if (BO->isAdditiveOp() && !WideArith)
       return emitPointerArithmetic(CGF, BO, BaseInfo, TBAAInfo, IsKnownNonNull);
   }
 
@@ -2200,6 +2235,13 @@ bool CodeGenFunction::IsWrappedCXXThis(const Expr *Obj) {
     }
   }
   return true;
+}
+
+LValue CodeGenFunction::EmitLValueForAddrOf(const Expr *E) {
+  // '&a[n]' is one past the end and reads nothing.
+  if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E->IgnoreParens()))
+    return EmitArraySubscriptExpr(ASE, /*Accessed=*/false);
+  return EmitLValue(E);
 }
 
 LValue CodeGenFunction::EmitCheckedLValue(const Expr *E, TypeCheckKind TCK) {
@@ -2379,8 +2421,15 @@ LValue CodeGenFunction::EmitLValueHelper(const Expr *E,
     return EmitStmtExprLValue(cast<StmtExpr>(E));
   case Expr::UnaryOperatorClass:
     return EmitUnaryOpLValue(cast<UnaryOperator>(E));
-  case Expr::ArraySubscriptExprClass:
-    return EmitArraySubscriptExpr(cast<ArraySubscriptExpr>(E));
+  case Expr::ArraySubscriptExprClass: {
+    // Safe C checks every subscript here, whatever is done with it ('a[i]++',
+    // an atomic, a vector component): callers that forget to ask for the check
+    // were holes. Taking an address goes through EmitLValueForAddrOf.
+    const auto *ASE = cast<ArraySubscriptExpr>(E);
+    return EmitArraySubscriptExpr(
+        ASE, /*Accessed=*/getLangOpts().SafeC &&
+                 ASE->getBase()->getType()->isPointerTypeWithBounds());
+  }
   case Expr::MatrixSingleSubscriptExprClass:
     return EmitMatrixSingleSubscriptExpr(cast<MatrixSingleSubscriptExpr>(E));
   case Expr::MatrixSubscriptExprClass:
@@ -5106,6 +5155,84 @@ void CodeGenFunction::EmitUnreachable(SourceLocation Loc) {
   Builder.CreateUnreachable();
 }
 
+/// void __safec_panic(const char *msg, size_t len): flushes stdio so what the
+/// program printed comes first, writes msg to stderr, then traps. A trap, not
+/// abort(): SIGTRAP says Safe C stopped it, where SIGABRT could be malloc
+/// catching a double free (the hole gates tell them apart this way). Emitted into
+/// each module (linkonce_odr, hidden), not taken from a header or runtime
+/// library: Safe C has neither, and a header body would be checked as Safe C.
+/// __safec_panic_at(rec): rec is { const char *where, const char *why,
+/// unsigned line, unsigned col }; with line 0, 'where' is the function's name.
+/// One per module, generated here like __safec_panic: no runtime library.
+llvm::Function *CodeGenModule::getSafeCPanicAt() {
+  CodeGenModule &CGM = *this;
+  llvm::Module &M = CGM.getModule();
+  if (llvm::Function *F = M.getFunction("__safec_panic_at"))
+    return F;
+  llvm::LLVMContext &Ctx = CGM.getLLVMContext();
+  auto *F = llvm::Function::Create(
+      llvm::FunctionType::get(CGM.VoidTy, {CGM.Int8PtrTy}, false),
+      llvm::GlobalValue::LinkOnceODRLinkage, "__safec_panic_at", M);
+  F->setVisibility(llvm::GlobalValue::HiddenVisibility);
+  F->setDoesNotReturn();
+  F->setDoesNotThrow();
+  F->addFnAttr(llvm::Attribute::Cold);
+  F->addFnAttr(llvm::Attribute::NoInline);
+  auto *Rec = llvm::StructType::get(Ctx, {CGM.Int8PtrTy, CGM.Int8PtrTy,
+                                          CGM.Int32Ty, CGM.Int32Ty});
+  llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "", F));
+  llvm::Value *A = F->getArg(0);
+  auto Field = [&](unsigned I, llvm::Type *T) {
+    return B.CreateLoad(T, B.CreateStructGEP(Rec, A, I));
+  };
+  llvm::Value *Where = Field(0, CGM.Int8PtrTy), *Why = Field(1, CGM.Int8PtrTy);
+  llvm::Value *Line = Field(2, CGM.Int32Ty), *Col = Field(3, CGM.Int32Ty);
+  llvm::FunctionCallee Flush = M.getOrInsertFunction(
+      "fflush", llvm::FunctionType::get(CGM.IntTy, {CGM.Int8PtrTy}, false));
+  llvm::FunctionCallee Print = M.getOrInsertFunction(
+      "dprintf", llvm::FunctionType::get(CGM.IntTy, {CGM.IntTy, CGM.Int8PtrTy}, true));
+  B.CreateCall(Flush, {llvm::ConstantPointerNull::get(CGM.Int8PtrTy)});
+  auto *At = llvm::BasicBlock::Create(Ctx, "at", F);
+  auto *In = llvm::BasicBlock::Create(Ctx, "in", F);
+  auto *Stop = llvm::BasicBlock::Create(Ctx, "stop", F);
+  B.CreateCondBr(B.CreateICmpNE(Line, B.getInt32(0)), At, In);
+  llvm::Value *Two = llvm::ConstantInt::get(CGM.IntTy, 2);
+  B.SetInsertPoint(At);
+  B.CreateCall(Print, {Two, B.CreateGlobalString("panicked at %s:%u:%u:\n%s\n"),
+                       Where, Line, Col, Why});
+  B.CreateBr(Stop);
+  B.SetInsertPoint(In);
+  B.CreateCall(Print, {Two, B.CreateGlobalString(
+                                "panicked in '%s' (build with -g for the line):\n%s\n"),
+                       Where, Why});
+  B.CreateBr(Stop);
+  B.SetInsertPoint(Stop);
+  B.CreateCall(CGM.getIntrinsic(llvm::Intrinsic::trap))->setDoesNotReturn();
+  B.CreateUnreachable();
+  return F;
+}
+
+llvm::Value *CodeGenFunction::EmitSafeCRangesApart(llvm::Value *Dest,
+                                                   llvm::Value *Src,
+                                                   llvm::Value *Size) {
+  llvm::Value *D = Builder.CreatePtrToInt(Dest, IntPtrTy);
+  llvm::Value *S = Builder.CreatePtrToInt(Src, IntPtrTy);
+  llvm::Value *N = Builder.CreateZExtOrTrunc(Size, IntPtrTy);
+  llvm::Value *Apart =
+      Builder.CreateOr(Builder.CreateICmpULE(Builder.CreateAdd(D, N), S),
+                       Builder.CreateICmpULE(Builder.CreateAdd(S, N), D));
+  // The ptrtoints keep a local in memory (SROA gives up on them), and whether
+  // the local's address escapes is known only after inlining.
+  // SafeCOverlapFoldPass finds these by the tag and drops the ones that cannot
+  // fail. The tag goes on this 'or' and not on the caller's: once inlining
+  // makes N a constant, the caller's 'N == 0' term folds and its 'or' is
+  // replaced, which would drop the tag. A check that loses it is kept.
+  if (auto *I = dyn_cast<llvm::Instruction>(Apart))
+    I->setMetadata(llvm::SafeCOverlapMDName,
+                   llvm::MDNode::get(getLLVMContext(), {}));
+  return Apart;
+}
+
 void CodeGenFunction::EmitTrapCheck(llvm::Value *Checked,
                                     SanitizerHandler CheckHandlerID,
                                     bool NoMerge, const TrapReason *TR,
@@ -5120,6 +5247,9 @@ void CodeGenFunction::EmitTrapCheck(llvm::Value *Checked,
   llvm::BasicBlock *&TrapBB = TrapBBs[CheckHandlerID];
 
   llvm::DILocation *TrapLocation = Builder.getCurrentDebugLocation();
+  // The check's own line, before TrapLocation gains the trap-reason frame.
+  llvm::DILocation *CheckLocation = TrapLocation;
+  bool SafeCPanic = getLangOpts().SafeC && ClSafeCPanic;
   llvm::StringRef TrapMessage;
   llvm::StringRef TrapCategory;
   /* TO_UPSTREAM(BoundsSafety) ON*/
@@ -5151,6 +5281,60 @@ void CodeGenFunction::EmitTrapCheck(llvm::Value *Checked,
         TrapLocation, TrapCategory, TrapMessage);
   }
   /* TO_UPSTREAM(BoundsSafety) OFF*/
+
+  // Safe C: every failed check of the function branches to one block that
+  // calls __safec_panic_at with its location record, picked by a phi. Each
+  // check costs a branch and a record (file and message strings shared), not
+  // a call and a whole message of its own.
+  if (SafeCPanic && !CGM.getCodeGenOpts().TrapFuncReturns &&
+      CGM.getCodeGenOpts().getBoundsSafetyTrapMode() ==
+          CodeGenOptions::BoundsSafetyTrapModeKind::Hard) {
+    std::string Why;
+    if (!TrapCategory.empty())
+      Why = (TrapCategory + (TrapMessage.empty() ? "" : ": ")).str();
+    Why += TrapMessage.empty() && TrapCategory.empty() ? "check failed"
+                                                       : TrapMessage.str();
+    llvm::Constant *Where;
+    unsigned Line = 0, Col = 0;
+    if (CheckLocation) {
+      Where = CGM.GetAddrOfConstantCString(CheckLocation->getFilename().str())
+                  .getPointer();
+      Line = CheckLocation->getLine();
+      Col = CheckLocation->getColumn();
+    } else {
+      Where = CGM.GetAddrOfConstantCString(CurFn->getName().str()).getPointer();
+    }
+    llvm::Constant *WhyC = CGM.GetAddrOfConstantCString(Why).getPointer();
+    auto *RecTy = llvm::StructType::get(getLLVMContext(),
+                                        {Int8PtrTy, Int8PtrTy, Int32Ty, Int32Ty});
+    auto *RecInit = llvm::ConstantStruct::get(
+        RecTy, {Where, WhyC, llvm::ConstantInt::get(Int32Ty, Line),
+                llvm::ConstantInt::get(Int32Ty, Col)});
+    auto *Rec = new llvm::GlobalVariable(CGM.getModule(), RecTy, /*isConstant=*/true,
+                                         llvm::GlobalValue::PrivateLinkage, RecInit,
+                                         "safec.check");
+    Rec->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    if (!SafeCPanicBB) {
+      SafeCPanicBB = llvm::BasicBlock::Create(getLLVMContext(), "safec.panic", CurFn);
+      llvm::IRBuilder<> PB(SafeCPanicBB);
+      SafeCPanicPhi = PB.CreatePHI(Int8PtrTy, 4, "safec.check");
+      llvm::CallInst *PanicCall =
+          PB.CreateCall(CGM.getSafeCPanicAt(), {SafeCPanicPhi});
+      PanicCall->setDoesNotReturn();
+      PanicCall->setDoesNotThrow();
+      if (llvm::DISubprogram *SP = CurFn->getSubprogram())
+        PanicCall->setDebugLoc(llvm::DILocation::get(getLLVMContext(), 0, 0, SP));
+      PB.CreateUnreachable();
+    }
+    llvm::BasicBlock *From = Builder.GetInsertBlock();
+    auto *Br = Builder.CreateCondBr(Checked, Cont, SafeCPanicBB,
+                                    llvm::MDBuilder(getLLVMContext()).createLikelyBranchWeights());
+    if (!Annotation.empty())
+      Br->addAnnotationMetadata(Annotation);
+    SafeCPanicPhi->addIncoming(Rec, From);
+    EmitBlock(Cont);
+    return;
+  }
 
   NoMerge = NoMerge || !CGM.getCodeGenOpts().isOptimizedBuild() ||
             (CurCodeDecl && CurCodeDecl->hasAttr<OptimizeNoneAttr>());
@@ -5307,6 +5491,8 @@ void CodeGenFunction::EmitTrapCheck(llvm::Value *Checked,
 void CodeGenFunction::EmitBoundsSafetyTrapCheck(
     llvm::Value *Checked, BoundsSafetyTrapKind kind,
     BoundsSafetyTrapCtx::Kind TrapCtx, TrapReason *TR) {
+  if (safeCNoBoundsChecks(CurFuncDecl))
+    return;
   auto OptRemark = GetBoundsSafetyOptRemarkForTrap(kind);
   assert(BoundsSafetyOptRemarkScope::InScope(this, OptRemark));
 
@@ -5431,6 +5617,58 @@ static const Expr *isSimpleArrayDecayOperand(const Expr *E) {
   return SubExpr;
 }
 
+// Safe C: a subscript GEP whose byte offset is a constant in [0, 2^32) gets
+// 'nuw'. It is emitted before its bounds checks, so 'inbounds' would be
+// wrong (an out-of-bounds index would make the checks compare poison), but
+// it cannot wrap: no object a Safe C pointer can point into is within 4 GiB
+// of the top of the address space (user space ends far below 2^63, and
+// integer-to-pointer casts need '__unsafe'). With 'nuw', ConstraintElimination
+// sees that o[7] passing its checks implies o[1] through o[6] pass theirs.
+static llvm::GEPNoWrapFlags safeCConstantGEPFlags(CodeGenFunction &CGF,
+                                                  llvm::Type *elemType,
+                                                  ArrayRef<llvm::Value *> indices) {
+  if (!CGF.getLangOpts().SafeC)
+    return llvm::GEPNoWrapFlags::none();
+  const llvm::DataLayout &DL = CGF.CGM.getDataLayout();
+  llvm::SmallVector<llvm::Value *, 4> Idx(indices);
+  for (llvm::Value *V : Idx) {
+    auto *C = dyn_cast<llvm::ConstantInt>(V);
+    if (!C || C->isNegative() || C->getValue().getActiveBits() > 32)
+      return llvm::GEPNoWrapFlags::none();
+  }
+  llvm::APInt Off(DL.getIndexTypeSizeInBits(CGF.Builder.getPtrTy()), 0);
+  if (!elemType->isSized())
+    return llvm::GEPNoWrapFlags::none();
+  // Sum the offset by hand: the first index scales the element type, the
+  // rest step into it (arrays and structs).
+  llvm::Type *Ty = elemType;
+  for (unsigned I = 0; I != Idx.size(); ++I) {
+    uint64_t K = cast<llvm::ConstantInt>(Idx[I])->getZExtValue();
+    if (I == 0) {
+      Off += llvm::APInt(Off.getBitWidth(), K) *
+             DL.getTypeAllocSize(Ty).getFixedValue();
+      continue;
+    }
+    if (auto *ST = dyn_cast<llvm::StructType>(Ty)) {
+      if (K >= ST->getNumElements())
+        return llvm::GEPNoWrapFlags::none();
+      Off += DL.getStructLayout(ST)->getElementOffset(K).getFixedValue();
+      Ty = ST->getElementType(K);
+    } else if (auto *AT = dyn_cast<llvm::ArrayType>(Ty)) {
+      Ty = AT->getElementType();
+      Off += llvm::APInt(Off.getBitWidth(), K) *
+             DL.getTypeAllocSize(Ty).getFixedValue();
+    } else {
+      return llvm::GEPNoWrapFlags::none();
+    }
+    if (Off.getActiveBits() > 32)
+      return llvm::GEPNoWrapFlags::none();
+  }
+  if (Off.getActiveBits() > 32)
+    return llvm::GEPNoWrapFlags::none();
+  return llvm::GEPNoWrapFlags::noUnsignedWrap();
+}
+
 static llvm::Value *emitArraySubscriptGEP(CodeGenFunction &CGF,
                                           llvm::Type *elemType,
                                           llvm::Value *ptr,
@@ -5447,7 +5685,8 @@ static llvm::Value *emitArraySubscriptGEP(CodeGenFunction &CGF,
                                       CodeGenFunction::NotSubtraction, loc,
                                       name);
   } else {
-    return CGF.Builder.CreateGEP(elemType, ptr, indices, name);
+    return CGF.Builder.CreateGEP(elemType, ptr, indices, name,
+                                 safeCConstantGEPFlags(CGF, elemType, indices));
   }
 }
 
@@ -5469,7 +5708,9 @@ static Address emitArraySubscriptGEP(CodeGenFunction &CGF, Address addr,
                                       CodeGenFunction::NotSubtraction, loc,
                                       align, name);
   } else {
-    return CGF.Builder.CreateGEP(addr, indices, elementType, align, name);
+    return CGF.Builder.CreateGEP(
+        addr, indices, elementType, align, name,
+        safeCConstantGEPFlags(CGF, addr.getElementType(), indices));
   }
 }
 
@@ -5694,7 +5935,9 @@ CodeGenFunction::EmitWidePtrArraySubscriptExpr(const ArraySubscriptExpr *E,
   Addr = emitArraySubscriptGEP(*this, Addr, Idx, E->getType(),
                                /*inbounds*/ false, IdxSigned, E->getExprLoc(),
                                ArrayTyPtr, E->getBase());
-  if (Accessed) {
+  // Safe C: a row of a two-dimensional array is never accessed itself; what
+  // is made from it carries the row's bounds, so the row must be in range.
+  if (Accessed || (getLangOpts().SafeC && E->getType()->isArrayType())) {
     // __indexable pointers should have been cast to __bidi_indexable in Sema.
     assert(E->getBase()->getType()->isBidiIndexablePointerType());
     if (WidePtrAddr.isValid()) {
@@ -5910,6 +6153,43 @@ LValue CodeGenFunction::EmitArraySubscriptExpr(const ArraySubscriptExpr *E,
 
     if (SanOpts.has(SanitizerKind::ArrayBounds))
       EmitBoundsCheck(E, E->getBase(), Idx, IdxTy, Accessed);
+
+    // Safe C++ lets main read argv[i] (SemaSafeCXX: isMainArgv); i must be
+    // below the argc main was called with, which the program cannot change.
+    if (getLangOpts().SafeCXX && CurFn && CurFn->arg_size() >= 2)
+      if (const auto *FD = dyn_cast_or_null<FunctionDecl>(CurFuncDecl);
+          FD && FD->isMain() && FD->getNumParams() >= 2)
+        if (const auto *DRE = dyn_cast<DeclRefExpr>(
+                E->getBase()->IgnoreParenImpCasts());
+            DRE && DRE->getDecl() == FD->getParamDecl(1)) {
+          llvm::Value *Argc = CurFn->getArg(0);
+          llvm::Value *I64 = Builder.CreateIntCast(Idx, Int64Ty, IdxSigned);
+          llvm::Value *N64 = Builder.CreateIntCast(Argc, Int64Ty, true);
+          EmitTrapCheck(Builder.CreateICmpULT(I64, N64),
+                        SanitizerHandler::OutOfBounds);
+        }
+
+    // Safe C++ lets a const table with static storage be read by a run-time
+    // index (SemaSafeCXX: constTable); the index must be below its
+    // bound. This covers every static array named directly, a superset of what
+    // Sema accepts, so the two cannot drift into an unchecked read.
+    if (getLangOpts().SafeCXX)
+      if (const auto *Decay =
+              dyn_cast<ImplicitCastExpr>(E->getBase()->IgnoreParens());
+          Decay && Decay->getCastKind() == CK_ArrayToPointerDecay)
+        if (const auto *DRE =
+                dyn_cast<DeclRefExpr>(Decay->getSubExpr()->IgnoreParens()))
+          if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+              VD && VD->getStorageDuration() == SD_Static)
+            if (const ConstantArrayType *AT =
+                    getContext().getAsConstantArrayType(
+                        Decay->getSubExpr()->getType())) {
+              llvm::Value *I64 = Builder.CreateIntCast(Idx, Int64Ty, IdxSigned);
+              EmitTrapCheck(
+                  Builder.CreateICmpULT(
+                      I64, llvm::ConstantInt::get(Int64Ty, AT->getZExtSize())),
+                  SanitizerHandler::OutOfBounds);
+            }
 
     // Extend or truncate the index type to 32 or 64-bits.
     if (Promote && Idx->getType() != IntPtrTy)
@@ -7421,6 +7701,130 @@ RValue CodeGenFunction::EmitCallExpr(const CallExpr *E,
   if (E->getCallee()->getType()->isBlockPointerType())
     return EmitBlockCallExpr(E, ReturnValue, CallOrInvoke);
 
+  // Safe C: malloc returns zeroed memory. An uninitialized pointer field in a
+  // heap struct would otherwise be a wild pointer; zeroed, it is null and
+  // traps on use. Matched by name rather than builtin ID so -fno-builtin
+  // cannot turn it off.
+  if (getLangOpts().SafeC && E->getNumArgs() == 1)
+    if (const FunctionDecl *FD = E->getDirectCallee();
+        FD && FD->getIdentifier() && FD->getName() == "malloc" &&
+        FD->isExternC() && FD->getNumParams() == 1) {
+      llvm::Value *Size = EmitScalarExpr(E->getArg(0));
+      Size = Builder.CreateZExtOrTrunc(Size, SizeTy);
+      llvm::FunctionCallee Calloc = CGM.CreateRuntimeFunction(
+          llvm::FunctionType::get(VoidPtrTy, {SizeTy, SizeTy}, false),
+          "calloc");
+      llvm::CallInst *Call =
+          EmitNounwindRuntimeCall(Calloc, {llvm::ConstantInt::get(SizeTy, 1),
+                                           Size});
+      Call->addRetAttr(llvm::Attribute::NoAlias);
+      *CallOrInvoke = Call;
+      return RValue::get(Call);
+    }
+
+  // Safe C: a <ctype.h> function's argument must be EOF or an unsigned char's
+  // value (C17 7.4p1); glibc's indexes a table with whatever it gets, so
+  // isalpha(10000000) reads far out of bounds (Apple's handles any value). The
+  // check is by name, so it holds for every libc.
+  if (getLangOpts().SafeC && E->getNumArgs() == 1)
+    if (const FunctionDecl *FD = E->getDirectCallee();
+        FD && FD->getIdentifier() && FD->isExternC() &&
+        FD->getNumParams() == 1 &&
+        FD->getParamDecl(0)->getType()->isSpecificBuiltinType(
+            BuiltinType::Int) &&
+        FD->getReturnType()->isSpecificBuiltinType(BuiltinType::Int) &&
+        llvm::is_contained({"isalnum", "isalpha", "isblank", "iscntrl",
+                            "isdigit", "isgraph", "islower", "isprint",
+                            "ispunct", "isspace", "isupper", "isxdigit",
+                            "tolower", "toupper"},
+                           FD->getName())) {
+      llvm::Value *C = EmitScalarExpr(E->getArg(0));
+      BoundsSafetyOptRemarkScope Scope(
+          this, GetBoundsSafetyOptRemarkForTrap(BNS_TRAP_GENERAL));
+      // -1 <= c <= 255: c + 1 as unsigned is at most 256.
+      llvm::Value *Ok = Builder.CreateICmpULE(
+          Builder.CreateAdd(C, llvm::ConstantInt::get(C->getType(), 1)),
+          llvm::ConstantInt::get(C->getType(), 256));
+      EmitBoundsSafetyTrapCheck(Ok, BNS_TRAP_GENERAL);
+      llvm::FunctionCallee Fn = CGM.CreateRuntimeFunction(
+          llvm::FunctionType::get(IntTy, {IntTy}, false), FD->getName());
+      llvm::CallInst *Call = EmitNounwindRuntimeCall(Fn, {C});
+      *CallOrInvoke = Call;
+      return RValue::get(Call);
+    }
+
+  // Safe C: realloc(NULL, n) allocates like malloc(n), so it is zeroed the same
+  // way; otherwise its bytes can be read before they are written, and hold what
+  // an earlier allocation left there.
+  if (getLangOpts().SafeC && E->getNumArgs() == 2)
+    if (const FunctionDecl *FD = E->getDirectCallee();
+        FD && FD->getIdentifier() && FD->getName() == "realloc" &&
+        FD->isExternC() && FD->getNumParams() == 2 &&
+        E->getArg(0)->IgnoreParenImpCasts()->isNullPointerConstant(
+            getContext(), Expr::NPC_ValueDependentIsNotNull)) {
+      llvm::Value *Size = EmitScalarExpr(E->getArg(1));
+      Size = Builder.CreateZExtOrTrunc(Size, SizeTy);
+      llvm::FunctionCallee Calloc = CGM.CreateRuntimeFunction(
+          llvm::FunctionType::get(VoidPtrTy, {SizeTy, SizeTy}, false),
+          "calloc");
+      llvm::CallInst *Call =
+          EmitNounwindRuntimeCall(Calloc, {llvm::ConstantInt::get(SizeTy, 1),
+                                           Size});
+      Call->addRetAttr(llvm::Attribute::NoAlias);
+      *CallOrInvoke = Call;
+      return RValue::get(Call);
+    }
+
+  // Safe C: the bytes realloc(p, n) adds are zeroed too. The old size is the
+  // allocator's (malloc_size, malloc_usable_size), not p's bounds, which can be
+  // smaller than the block (a one-element pointer to an array): zeroing from
+  // there would wipe live data. Bytes between the size asked for and the
+  // block's size were zeroed by calloc (malloc is emitted as calloc, and calloc
+  // clears the whole block) and bounds keep code from writing them.
+  if (getLangOpts().SafeC && E->getNumArgs() == 2)
+    if (const FunctionDecl *FD = E->getDirectCallee();
+        FD && FD->getIdentifier() && FD->getName() == "realloc" &&
+        FD->isExternC() && FD->getNumParams() == 2) {
+      llvm::Value *Old = EmitScalarExpr(E->getArg(0));
+      llvm::Value *Size = Builder.CreateZExtOrTrunc(
+          EmitScalarExpr(E->getArg(1)), SizeTy);
+      Old = Builder.CreatePointerCast(Old, VoidPtrTy);
+      llvm::FunctionCallee UsableSize = CGM.CreateRuntimeFunction(
+          llvm::FunctionType::get(SizeTy, {VoidPtrTy}, false),
+          getTarget().getTriple().isOSDarwin() ? "malloc_size"
+                                               : "malloc_usable_size");
+      // malloc_size(NULL) is not defined everywhere: ask only for a block.
+      llvm::BasicBlock *Entry = Builder.GetInsertBlock();
+      llvm::BasicBlock *Ask = createBasicBlock("safec.realloc.size");
+      llvm::BasicBlock *Grow = createBasicBlock("safec.realloc");
+      Builder.CreateCondBr(Builder.CreateIsNotNull(Old), Ask, Grow);
+      EmitBlock(Ask);
+      llvm::Value *Known = EmitNounwindRuntimeCall(UsableSize, {Old});
+      llvm::BasicBlock *AskEnd = Builder.GetInsertBlock();
+      EmitBlock(Grow);
+      llvm::PHINode *OldSize = Builder.CreatePHI(SizeTy, 2, "safec.oldsize");
+      OldSize->addIncoming(llvm::ConstantInt::get(SizeTy, 0), Entry);
+      OldSize->addIncoming(Known, AskEnd);
+      llvm::FunctionCallee Realloc = CGM.CreateRuntimeFunction(
+          llvm::FunctionType::get(VoidPtrTy, {VoidPtrTy, SizeTy}, false),
+          "realloc");
+      llvm::CallInst *New = EmitNounwindRuntimeCall(Realloc, {Old, Size});
+      llvm::BasicBlock *Zero = createBasicBlock("safec.realloc.zero");
+      llvm::BasicBlock *Done = createBasicBlock("safec.realloc.done");
+      Builder.CreateCondBr(
+          Builder.CreateAnd(Builder.CreateIsNotNull(New),
+                            Builder.CreateICmpUGT(Size, OldSize)),
+          Zero, Done);
+      EmitBlock(Zero);
+      Builder.CreateMemSet(
+          Builder.CreateInBoundsGEP(Int8Ty, New, OldSize),
+          Builder.getInt8(0), Builder.CreateSub(Size, OldSize),
+          llvm::MaybeAlign(1));
+      EmitBlock(Done);
+      *CallOrInvoke = New;
+      return RValue::get(New);
+    }
+
   if (const auto *CE = dyn_cast<CXXMemberCallExpr>(E))
     return EmitCXXMemberCallExpr(CE, ReturnValue, CallOrInvoke);
 
@@ -7629,6 +8033,11 @@ CGCallee CodeGenFunction::EmitCallee(const Expr *E) {
       if (const auto *PtrType = SubExpr->getType()->getAs<PointerType>()) {
         std::pair<llvm::Value *, CGPointerAuthInfo> Result =
             EmitOrigPointerRValue(E);
+        // Safe C: a function pointer may come from memory never set.
+        if (getLangOpts().SafeC && !getLangOpts().CPlusPlus &&
+            Result.first->getType()->isPointerTy())
+          EmitTrapCheck(Builder.CreateIsNotNull(Result.first),
+                        SanitizerHandler::TypeMismatch);
 
         QualType FunctionType = PtrType->getPointeeType();
         assert(FunctionType->isFunctionType());
@@ -7701,6 +8110,10 @@ CGCallee CodeGenFunction::EmitCallee(const Expr *E) {
   if (auto ptrType = E->getType()->getAs<PointerType>()) {
     calleePtr = EmitScalarExpr(E);
     functionType = ptrType->getPointeeType();
+    // Safe C: a function pointer may come from memory that was never set.
+    if (getLangOpts().SafeC && !getLangOpts().CPlusPlus)
+      EmitTrapCheck(Builder.CreateIsNotNull(calleePtr),
+                    SanitizerHandler::TypeMismatch);
   } else {
     functionType = E->getType();
     calleePtr = EmitLValue(E, KnownNonNull).getPointer(*this);

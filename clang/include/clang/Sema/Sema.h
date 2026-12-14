@@ -115,6 +115,9 @@ struct InlineAsmIdentifierInfo;
 } // namespace llvm
 
 namespace clang {
+class SafeCState;
+}
+namespace clang {
 class ADLResult;
 class APValue;
 class ASTConstraintSatisfaction;
@@ -1405,9 +1408,67 @@ public:
   NamedDecl *getCurFunctionOrMethodDecl() const;
 
   /// Warn if we're implicitly casting from a _Nullable pointer type to a
-  /// _Nonnull one.
+  /// _Nonnull one. Suppressed when the nullability safety analysis covers the
+  /// enclosing function (see clang::isNullabilitySafetyOptedIn), since the
+  /// flow-sensitive check reports the same conversions more precisely.
   void diagnoseNullableToNonnullConversion(QualType DstType, QualType SrcType,
                                            SourceLocation Loc);
+
+
+  /// Function and method definitions whose body began inside a
+  /// `#pragma clang assume_nonnull` region, recorded under
+  /// -fnullability-safety so the end-of-TU analysis can opt them in after
+  /// the pragma state is gone.
+  llvm::SmallPtrSet<const Decl *, 8> NullabilitySafetyAssumeNonnullDefs;
+
+  /// Errors issued under -fsafe-c by re-issuing a safety warning (see
+  /// SemaBase::Diag). The AST is still valid after them, so end-of-TU
+  /// analyses keep running when these are the only errors; otherwise the
+  /// first Safe C error would hide every later one.
+  unsigned NumSafeCSafetyErrors = 0;
+
+  /// Set by the ClangIR ownership pass when it will check this TU. It runs
+  /// after the end of the TU, and an `__unsafe` block may be needed only by it
+  /// (to follow an `_Unchecked` pointer), so it reports unused `__unsafe`
+  /// itself. It judges each function-level `__unsafe` on its own (needed to
+  /// turn ownership off, or rejected), so that report leaves functions alone.
+  bool SafeCOwnershipReportsUnusedUnsafe = false;
+
+  /// Safe C (-fsafe-c) state, kept in its own type (lib/Sema/SafeCState.h)
+  /// so Safe C can grow without editing this header. Regions are `__unsafe`
+  /// statements and functions ([[clang::suppress("safe-c")]]); Safe C's own
+  /// safety diagnostics are not issued inside them.
+  std::unique_ptr<SafeCState> SafeC;
+  SafeCState &safeC();
+  /// Whether an `__unsafe` region is being parsed.
+  bool inSafeCUnsafeParse() const;
+  bool isInSafeCUnsafeRegion(SourceLocation Loc) const;
+  void beginSafeCUnsafeRegion(SourceLocation Begin, bool IsFunction);
+  void endSafeCUnsafeRegion(SourceLocation End);
+  /// Marks the innermost region holding \p Loc as needed.
+  void noteSafeCUnsafeRegionUsed(SourceLocation Loc);
+  /// Like Rust's unused_unsafe, at the end of the TU.
+  void emitSafeCUnusedUnsafeWarnings();
+  /// A Safe C diagnostic registered at run time (lib/Sema/SemaSafeC.cpp):
+  /// an unsilenceable error, ignored inside `__unsafe`. New Safe C
+  /// diagnostics belong there, not in DiagnosticSemaKinds.td.
+  SemaDiagnosticBuilder SafeCDiag(SourceLocation Loc, StringRef Key);
+
+  /// Safe C: whether any bytes are a valid \p T: no pointers (bytes would
+  /// forge one) and no _Bool (only 0 and 1 are valid, and code relies on it).
+  /// \p VoidIsPlain: treat void (unknown memory) as plain.
+  static bool isSafeCPlainData(const ASTContext &Ctx, QualType T,
+                               bool VoidIsPlain = false);
+
+  /// Safe C: reject pointer conversions, implicit or by cast, that can make
+  /// memory be read as the wrong type. Allowed: to void; null; fresh
+  /// allocations; identical types (nullability counted at every level);
+  /// between two pointer-free types. These are the conditions the Lean core
+  /// model (safe-c-lean/) needs for soundness. \p Synthesized marks casts the
+  /// compiler builds itself.
+  void checkSafeCVoidPointerConversion(const Expr *Src, QualType DestTy,
+                                       SourceLocation Loc,
+                                       bool Synthesized = false);
 
   /// Warn when implicitly casting 0 to nullptr.
   void diagnoseZeroToNullptrConversion(CastKind Kind, const Expr *E);
@@ -3574,7 +3635,7 @@ private:
                              const IdentifierInfo *FnName);
 
   /// Alerts the user that they are attempting to free a non-malloc'd object.
-  void CheckFreeArguments(const CallExpr *E);
+  void CheckFreeArguments(const CallExpr *E, unsigned ArgIdx = 0);
 
   void CheckReturnValExpr(Expr *RetValExp, QualType lhsType,
                           SourceLocation ReturnLoc, bool isObjCMethod = false,

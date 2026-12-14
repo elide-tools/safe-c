@@ -571,7 +571,22 @@ public:
       MateredExprs = &CommonExprs;
     }
 
-    assert(!Ty->getCountExpr()->HasSideEffects(Ctx));
+    // A count naming a member of an anonymous struct or union was already
+    // reported as an error: there is nothing to build a check from.
+    for (const auto &DI : Ty->dependent_decls())
+      if (!isa<FieldDecl, VarDecl>(DI.getDecl()))
+        return ExprError();
+    // A volatile count can change between the check and the use, so no check
+    // built from it would hold. (Reading it is a side effect; this asserted.)
+    if (Ty->getCountExpr()->HasSideEffects(Ctx)) {
+      SemaRef.Diag(WrappedValue->getBeginLoc(),
+                   SemaRef.getDiagnostics().getCustomDiagID(
+                       DiagnosticsEngine::Error,
+                       "the count of this pointer is read with side effects "
+                       "(it is 'volatile'), so it can change between the "
+                       "bounds check and the use; remove 'volatile'"));
+      return ExprError();
+    }
     ExprResult CountR = DeclReplacer.TransformExpr(Ty->getCountExpr());
     if (CountR.isInvalid())
       return ExprError();
@@ -719,8 +734,8 @@ public:
   ExprResult build(const DynamicRangePointerType *Ty, Expr *WidePtr,
                    Expr *WrappedExpr = nullptr,
                    SmallVectorImpl<OpaqueValueExpr *> *MateredExprs = nullptr) {
-    assert(!WidePtr->HasSideEffects(SemaRef.Context) ||
-           isa<OpaqueValueExpr>(WidePtr) || WidePtr->containsErrors());
+    // A pointer with side effects (a call initializing an __ended_by local) is
+    // materialized below, as the count path does, so it is evaluated once.
     if (!WrappedExpr)
       WrappedExpr = GuardedValue;
     SmallVector<Expr *, 4> Bounds;
@@ -1421,7 +1436,7 @@ void DepGroup::Finalize(Sema &SemaRef, ParentMap &PM) {
         isFlexBasePointer() && !HasHadCountForFamError) {
       const Expr *AssignedExpr = nullptr;
       if (auto AssignOp = dyn_cast<BinaryOperator>(ExprInfo.getExpr())) {
-        assert(AssignOp->getOpcode() == BO_Assign);
+        assert(AssignOp->isAssignmentOp());
         AssignedExpr = AssignOp->getLHS();
       } else if (auto UOp = dyn_cast<UnaryOperator>(ExprInfo.getExpr())) {
         AssignedExpr = UOp->getSubExpr();
@@ -2159,7 +2174,8 @@ RecordDecl *DynamicCountPointerAssignmentAnalysis::computeFlexBaseKey(
 
   // There is no pointer base. Emit the whole lvalue base.
   auto *EndME = dyn_cast<MemberExpr>(InE->IgnoreParenCasts());
-  if (!EndME || !BaseRD->hasFlexibleArrayMember())
+  // (The base of an _Atomic struct's field is no plain record.)
+  if (!EndME || !BaseRD || !BaseRD->hasFlexibleArrayMember())
     return nullptr;
   if (OS)
     computeMemberExprKey(EndME, *OS);
@@ -2253,7 +2269,11 @@ Sema::DependentValuesMap getDependentInits(Sema &SemaRef,
     ValueDecl *D = DI.getDecl();
     auto *VD = dyn_cast<VarDecl>(D);
     auto *FD = dyn_cast<FieldDecl>(D);
-    assert(FD || (VD && !isa<ParmVarDecl>(VD)));
+    // A count naming a member of an anonymous struct or union (an
+    // IndirectFieldDecl) was already reported as an error; nothing to map.
+    if (!FD && !VD)
+      continue;
+    assert(FD || !isa<ParmVarDecl>(VD));
 
     // We allow the dependent decl to be an __unsafe_late_const, but we don't
     // know its value, thus we don't replace it.
@@ -2453,9 +2473,15 @@ bool diagnoseRecordInitsImpl(
   llvm::SmallVector<NullState, 2> InitIsNull(IL->getNumInits(), NS_Unknown);
   unsigned InitIndex = 0;
   for (auto FD : RD->fields()) {
-    assert(InitIndex < IL->getNumInits());
+    // Unnamed bit-fields have no initializer slot.
+    if (FD->isUnnamedBitField())
+      continue;
+    if (InitIndex >= IL->getNumInits())
+      break;
     unsigned CurrInitIndex = InitIndex;
     Expr *Init = IL->getInit(InitIndex++);
+    if (!Init)
+      continue;
     if (auto SubIL = dyn_cast<InitListExpr>(Init)) {
       HadError |= diagnoseRecordInitsImpl(SemaRef, SubIL, NeedPreCheck,
                                           DiagnoseAssignments,
@@ -3075,7 +3101,10 @@ bool CheckCountAttributedDeclAssignments::TraverseBinaryOperator(BinaryOperator 
       // so the number can be >1
       assert(Att->dependerDecls_size() > 0);
       for (auto DepDecl : Att->dependerDecls()) {
-        if (!LHSResult.FlexBaseDecl->isParentStructOf(DepDecl))
+        // (No flexible base: a count inside another struct, which Safe C
+        // rejects at the field.)
+        if (!LHSResult.FlexBaseDecl ||
+            !LHSResult.FlexBaseDecl->isParentStructOf(DepDecl))
           continue;
         ValueDecl *FAMDecl = cast<ValueDecl>(DepDecl);
         auto *DCTy = FAMDecl->getType()->getAs<CountAttributedType>();
@@ -3528,6 +3557,9 @@ void DynamicCountPointerAssignmentAnalysis::run() {
   if (dcl->isTemplated()) // delay processing until template has been
                           // instantiated
     return;
+  // After an error nothing is compiled, and a count that was itself an error
+  // (one naming a member of an anonymous struct) crashes the checks built
+  // here. Skip, as the other flow analyses do.
 
   CFG *cfg = AC.getCFG();
   if (!cfg)

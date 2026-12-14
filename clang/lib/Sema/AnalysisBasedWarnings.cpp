@@ -13,7 +13,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Sema/AnalysisBasedWarnings.h"
+#include "SafeCState.h"
 #include "SemaLifetimeSafety.h"
+#include "SemaSafeCXX.h"
 #include "TypeLocBuilder.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
@@ -33,6 +35,7 @@
 #include "clang/Analysis/Analyses/CalledOnceCheck.h"
 #include "clang/Analysis/Analyses/Consumed.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeSafety.h"
+#include "clang/Analysis/Analyses/NullabilitySafety.h"
 #include "clang/Analysis/Analyses/Ownership/SelfContainment.h"
 #include "clang/Analysis/Analyses/ReachableCode.h"
 #include "clang/Analysis/Analyses/ThreadSafety.h"
@@ -55,13 +58,17 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <algorithm>
 #include <deque>
@@ -69,6 +76,14 @@
 #include <optional>
 
 using namespace clang;
+
+// Tests only: Safe C turns Clang's thread-safety analysis on and its errors
+// cannot be silenced, which would hide whether the ownership checker's own lock
+// rules (SafeCOwnership.cpp) reject a program by themselves.
+static llvm::cl::opt<bool> SafeCNoThreadSafety(
+    "safe-c-no-thread-safety-analysis", llvm::cl::Hidden,
+    llvm::cl::desc("Do not force Clang's thread-safety analysis on under "
+                   "-fsafe-c (tests of Safe C's own lock checker)"));
 
 //===----------------------------------------------------------------------===//
 // Unreachable code analysis.
@@ -1692,6 +1707,9 @@ struct SortDiagBySourceLocation {
   SortDiagBySourceLocation(SourceManager &SM) : SM(SM) {}
 
   bool operator()(const DelayedDiag &left, const DelayedDiag &right) {
+    // Code the compiler made up (a bounds check's) has no place.
+    if (left.first.first.isInvalid() || right.first.first.isInvalid())
+      return left.first.first.isInvalid() && right.first.first.isValid();
     // Although this call will be slow, this is only called when outputting
     // multiple warnings.
     return SM.isBeforeInTranslationUnit(left.first.first, right.first.first);
@@ -3520,6 +3538,10 @@ sema::AnalysisBasedWarnings::getPolicyInEffectAt(SourceLocation Loc) {
 
   P.enableConsumedAnalysis = PolicyOverrides.enableConsumedAnalysis ||
                              areAnyEnabled(D, Loc, warn_use_in_invalid_state);
+  // Safe C (M5): locked data is checked always, like lifetimes.
+  P.enableThreadSafetyAnalysis |= S.getLangOpts().SafeC && !SafeCNoThreadSafety;
+  if (SafeCNoThreadSafety)
+    P.enableThreadSafetyAnalysis = false;
   return P;
 }
 
@@ -3668,7 +3690,10 @@ static void setLifetimeSafetyCFGBuildOptions(AnalysisDeclContext &AC) {
 // context (which is handled later at instantiation time).
 static bool shouldSkipAnalysisForDecl(Sema &S, const Decl *D) {
   DiagnosticsEngine &Diags = S.getDiagnostics();
-  if (Diags.getIgnoreAllWarnings() ||
+  // Safe C: the analyses report safety errors, which -w does not turn off
+  // (its other warnings are still dropped when emitted).
+  if ((Diags.getIgnoreAllWarnings() && !S.getLangOpts().SafeC &&
+       !S.getLangOpts().SafeCXX) ||
       (Diags.getSuppressSystemWarnings() &&
        S.SourceMgr.isInSystemHeader(D->getLocation())))
     return true;
@@ -3677,7 +3702,8 @@ static bool shouldSkipAnalysisForDecl(Sema &S, const Decl *D) {
 
 static void
 LifetimeSafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
-                         clang::lifetimes::LifetimeSafetyStats &LSStats) {
+                         clang::lifetimes::LifetimeSafetyStats &LSStats,
+                         bool OnlyCleanBodies) {
   llvm::TimeTraceScope TimeProfile("LifetimeSafetyTUAnalysis");
   CallGraph CG;
   CG.addToCallGraph(TU);
@@ -3689,6 +3715,8 @@ LifetimeSafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
       continue;
     const FunctionDecl *FD = CanonicalFD->getDefinition();
     if (!FD)
+      continue;
+    if (OnlyCleanBodies && !S.safeC().flowChecked(S, FD))
       continue;
     AnalysisDeclContext AC(nullptr, FD);
     setLifetimeSafetyCFGBuildOptions(AC);
@@ -3725,14 +3753,244 @@ static bool shouldSuggestUnsafeBufferUsageSuggestions(const Sema &S) {
                                              .ShowSafeBufferUsageSuggestions;
 }
 
+namespace {
+class NullabilitySafetyReporter : public NullabilitySafetyHandler {
+  Sema &S;
+  // Buffered so finishFunction() can sort by source location. The analysis
+  // reports in CFG block order, not source order (as in ThreadSafetyReporter).
+  DiagList Warnings;
+  // Dedupe key: (diag ID, location, distinguishing argument). The analysis
+  // can report the same location more than once per function; for example,
+  // `p - p` reports p once for each operand.
+  llvm::DenseSet<std::tuple<unsigned, SourceLocation, const void *>>
+      SeenDiags;
+
+  /// Returns true the first time this (ID, Loc, Arg) triple is seen since
+  /// the last finishFunction().
+  bool isFirst(unsigned DiagID, SourceLocation Loc,
+               const void *Arg = nullptr) {
+    return SeenDiags.insert({DiagID, Loc, Arg}).second;
+  }
+
+public:
+  explicit NullabilitySafetyReporter(Sema &S) : S(S) {}
+
+  /// Emit the function's buffered diagnostics in source-location order, then
+  /// reset the buffers.
+  void finishFunction(const Decl *) override {
+    Warnings.sort(SortDiagBySourceLocation(S.getSourceManager()));
+    for (const auto &Diag : Warnings) {
+      S.Diag(Diag.first.first, Diag.first.second);
+      for (const auto &Note : Diag.second)
+        S.Diag(Note.first, Note.second);
+    }
+    Warnings.clear();
+    // Dedupe only within a function, so each template instantiation still
+    // gets its own warning.
+    SeenDiags.clear();
+  }
+
+  QualType withoutUnspecifiedTag(QualType T) const {
+    Qualifiers Quals = T.getLocalQualifiers();
+    QualType U = T.getLocalUnqualifiedType();
+    bool Changed = false;
+    QualType Stripped = U;
+    if (AttributedType::stripOuterNullability(Stripped) ==
+        NullabilityKind::Unspecified) {
+      U = Stripped;
+      Changed = true;
+    }
+    if (const auto *PT = U->getAs<PointerType>()) {
+      QualType Pointee = withoutUnspecifiedTag(PT->getPointeeType());
+      if (Pointee != PT->getPointeeType()) {
+        U = S.Context.getPointerType(Pointee);
+        Changed = true;
+      }
+    }
+    return Changed ? S.Context.getQualifiedType(U, Quals) : T;
+  }
+
+  void handleNullableDereference(const Expr *DerefExpr,
+                                 QualType PtrType) override {
+    PtrType = withoutUnspecifiedTag(PtrType);
+    SourceLocation Loc = DerefExpr->getExprLoc();
+    // f() through a function pointer is reported as a call: no * is written.
+    // Smart pointer operator* arrives as an operator call and is a
+    // dereference.
+    bool IsCall =
+        isa<CallExpr>(DerefExpr) && !isa<CXXOperatorCallExpr>(DerefExpr);
+    unsigned DiagID = IsCall ? diag::warn_nullability_safety_call
+                             : diag::warn_nullability_safety_dereference;
+    if (!isFirst(DiagID, Loc, PtrType.getAsOpaquePtr()))
+      return;
+    PartialDiagnosticAt Warning(Loc, S.PDiag(DiagID) << PtrType);
+    PartialDiagnosticAt Note(
+        Loc, S.PDiag(IsCall ? diag::note_nullable_call_fix
+                            : diag::note_nullable_dereference_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableArithmetic(const Expr *ArithExpr, QualType PtrType,
+                                const VarDecl *VD) override {
+    PtrType = withoutUnspecifiedTag(PtrType);
+    SourceLocation Loc = ArithExpr->getExprLoc();
+    // Keyed on the variable, not the type: `a - b` faults both operands at one
+    // location, and they usually share a type.
+    if (!isFirst(diag::warn_nullability_safety_arithmetic, Loc, VD))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_arithmetic) << PtrType);
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_arithmetic_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableReturn(const Expr *ReturnExpr) override {
+    SourceLocation Loc = ReturnExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_return, Loc))
+      return;
+    PartialDiagnosticAt Warning(Loc,
+                                S.PDiag(diag::warn_nullability_safety_return));
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_return_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableAssignment(const Expr *AssignExpr,
+                                const VarDecl *LHSVar) override {
+    SourceLocation Loc = AssignExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_assignment, Loc, LHSVar))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_assignment) << LHSVar);
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_assignment_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableMemberAssignment(const Expr *AssignExpr,
+                                      const FieldDecl *Member) override {
+    SourceLocation Loc = AssignExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_member_assignment, Loc, Member))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_member_assignment)
+                 << Member);
+    PartialDiagnosticAt Note(
+        Loc, S.PDiag(diag::note_nullable_member_assignment_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableMemberAtExit(SourceLocation Loc,
+                                  const FieldDecl *Member) override {
+    if (!isFirst(diag::warn_nullability_safety_member_exit, Loc, Member))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_member_exit) << Member);
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_member_exit_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableArgument(const Expr *ArgExpr,
+                              const ParmVarDecl *Param) override {
+    SourceLocation Loc = ArgExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_argument, Loc, Param))
+      return;
+    PartialDiagnosticAt Warning(Loc,
+                                S.PDiag(diag::warn_nullability_safety_argument)
+                                    << Param->getDeclName().isEmpty() << Param
+                                    << Param->getFunctionScopeIndex() + 1);
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_argument_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableArgumentByIndex(const Expr *ArgExpr,
+                                     unsigned ParamIndex) override {
+    SourceLocation Loc = ArgExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_argument, Loc))
+      return;
+    // %select picks the index form: there is no parameter name.
+    PartialDiagnosticAt Warning(Loc,
+                                S.PDiag(diag::warn_nullability_safety_argument)
+                                    << true << "" << ParamIndex + 1);
+    PartialDiagnosticAt Note(Loc, S.PDiag(diag::note_nullable_argument_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableSlotAssignment(const Expr *RHS, const Expr *Base,
+                                    bool IsElement) override {
+    SourceLocation Loc = RHS->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_slot_assignment, Loc))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_slot_assignment)
+                 << IsElement << Base->getSourceRange()
+                 << (isa<DeclRefExpr>(Base)
+                         ? cast<DeclRefExpr>(Base)->getDecl()->getName()
+                         : StringRef("this pointer")));
+    PartialDiagnosticAt Note(Loc,
+                             S.PDiag(diag::note_nullable_slot_assignment_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+
+  void handleNullableAddressArgument(const Expr *ArgExpr,
+                                     const VarDecl *Var) override {
+    SourceLocation Loc = ArgExpr->getExprLoc();
+    if (!isFirst(diag::warn_nullability_safety_address_argument, Loc, Var))
+      return;
+    PartialDiagnosticAt Warning(
+        Loc, S.PDiag(diag::warn_nullability_safety_address_argument) << Var);
+    PartialDiagnosticAt Note(Loc,
+                             S.PDiag(diag::note_nullable_address_argument_fix));
+    Warnings.emplace_back(std::move(Warning), OptionalNotes(1, Note));
+  }
+};
+
+/// Run flow-sensitive nullability analysis over the entire TU, callees before
+/// callers (see runNullabilitySafetyOnTU).
+static void NullabilitySafetyTUAnalysis(Sema &S, TranslationUnitDecl *TU,
+                                        bool OnlyCleanBodies) {
+  llvm::TimeTraceScope TimeProfile("NullabilitySafetyTUAnalysis");
+  NullabilitySafetyReporter Reporter(S);
+  bool SkipSystemHeaders = S.getDiagnostics().getSuppressSystemWarnings();
+  NullabilitySafetyOptions Options =
+      NullabilitySafetyOptions::fromLangOptions(S.getLangOpts());
+  Options.AssumeNonnullDefs = &S.NullabilitySafetyAssumeNonnullDefs;
+  runNullabilitySafetyOnTU(TU, Reporter, Options, [&](const Decl *Def) {
+    if (OnlyCleanBodies && !S.safeC().flowChecked(S, Def))
+      return false;
+    return !SkipSystemHeaders ||
+           !S.SourceMgr.isInSystemHeader(Def->getLocation());
+  });
+}
+
+} // anonymous namespace
+
 void clang::sema::AnalysisBasedWarnings::IssueWarnings(
-     TranslationUnitDecl *TU) {
+    TranslationUnitDecl *TU) {
   if (!TU)
     return; // This is unexpected, give up quietly.
 
   DiagnosticsEngine &Diags = S.getDiagnostics();
 
-  if (S.hasUncompilableErrorOccurred() || Diags.getIgnoreAllWarnings())
+  // Safe C and Safe C++ still flow-check the bodies that had no error of
+  // their own, and say how many were left out, so that an error count taken
+  // while another error is left is never silently too low.
+  const bool Safe = S.getLangOpts().SafeC || S.getLangOpts().SafeCXX;
+  const bool OnlyCleanBodies = Safe && S.hasUncompilableErrorOccurred();
+  if (OnlyCleanBodies && !Diags.hasFatalErrorOccurred()) {
+    unsigned Left = S.safeC().BodiesNotFlowChecked.size();
+    if (Left) {
+      // (A note is dropped with the diagnostic before it, if that was.)
+      Diags.setLastDiagnosticIgnored(false);
+      S.Diag(SourceLocation(),
+             Diags.getCustomDiagID(
+                 DiagnosticsEngine::Note,
+                 "%0 function %plural{1:body|:bodies}0 with errors "
+                 "%plural{1:was|:were}0 not checked for nullable pointers, "
+                 "locks or lifetimes, and may have more errors"))
+          << Left;
+    }
+  }
+  if ((S.hasUncompilableErrorOccurred() && !OnlyCleanBodies) ||
+      Diags.hasFatalErrorOccurred() || (Diags.getIgnoreAllWarnings() && !Safe))
     // exit if having uncompilable errors or ignoring all warnings:
     return;
 
@@ -3740,7 +3998,7 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   // the '-Wunsafe-buffer-usage' analysis is performed at the end of the
   // translation unit. Otherwise, the analysis is more efficiently performed at
   // the end of each Decl during parsing.
-  if (shouldEmitUnsafeBufferUsageSuggestions(S)) {
+  if (shouldEmitUnsafeBufferUsageSuggestions(S) && !OnlyCleanBodies) {
     UnsafeBufferUsageReporter R(S, /*SuggestSuggestions=*/false);
 
     // The Callback function that performs analyses:
@@ -3766,14 +4024,47 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   }
 
   if (lifetimes::IsLifetimeSafetyEnabled(S, TU))
-    LifetimeSafetyTUAnalysis(S, TU, LSStats);
+    LifetimeSafetyTUAnalysis(S, TU, LSStats, OnlyCleanBodies);
+
+  // Run whenever -fnullability-safety is on, without first checking whether
+  // the warnings are enabled: diagnostic state at an invalid SourceLocation
+  // reflects only the command line and would miss warnings re-enabled by a
+  // pragma. Each diagnostic is still filtered at its own location.
+  if (S.getLangOpts().NullabilitySafety)
+    NullabilitySafetyTUAnalysis(S, TU, OnlyCleanBodies);
 
   if (ownership::shouldRunSelfContainmentInference(S.getDiagnostics()))
     ownership::inferClassSelfContainment(S.getASTContext());
 }
 
+namespace {
+// Safe C++: the analyses' errors (the borrow checker's, the bans') leave the
+// AST valid, so they count as safety errors. A template body instantiated
+// while another body is parsed (an auto return type, an implicit member) is
+// analyzed right then, and an error of its own uncounted would mark that
+// other body as having errors and skip all its checks.
+class AnalysisErrorsAreSafetyErrors {
+  Sema &S;
+  unsigned Errors, SafetyErrors;
+
+public:
+  AnalysisErrorsAreSafetyErrors(Sema &S)
+      : S(S), Errors(S.getDiagnostics().getNumErrors()),
+        SafetyErrors(S.NumSafeCSafetyErrors) {}
+  ~AnalysisErrorsAreSafetyErrors() {
+    if (!S.getLangOpts().SafeCXX)
+      return;
+    unsigned New = S.getDiagnostics().getNumErrors() - Errors;
+    unsigned NewSafety = S.NumSafeCSafetyErrors - SafetyErrors;
+    if (New > NewSafety)
+      S.NumSafeCSafetyErrors += New - NewSafety;
+  }
+};
+} // namespace
+
 void clang::sema::AnalysisBasedWarnings::IssueWarningsForImplicitFunction(
     const Decl *D) {
+  AnalysisErrorsAreSafetyErrors CountAsSafety(S);
   // Currently this runs only lifetime safety: a default member initializer
   // applied by a synthesized constructor can bind a view/pointer member to a
   // temporary that dies at the end of construction -- a dangling field that
@@ -3784,7 +4075,8 @@ void clang::sema::AnalysisBasedWarnings::IssueWarningsForImplicitFunction(
   // such definitions are reached only via the call-graph walk, not here.
   if (!lifetimes::IsLifetimeSafetyEnabled(S, D))
     return;
-  if (shouldSkipAnalysisForDecl(S, D) || S.hasUncompilableErrorOccurred())
+  if (shouldSkipAnalysisForDecl(S, D) ||
+      (S.hasUncompilableErrorOccurred() && !S.safeC().flowChecked(S, D)))
     return;
 
   // A synthesized constructor can only dangle a field through an NSDMI, so skip
@@ -3814,6 +4106,9 @@ void clang::sema::AnalysisBasedWarnings::IssueWarningsForImplicitFunction(
 void clang::sema::AnalysisBasedWarnings::IssueWarnings(
     sema::AnalysisBasedWarnings::Policy P, sema::FunctionScopeInfo *fscope,
     const Decl *D, QualType BlockType) {
+  std::optional<llvm::SaveAndRestore<const Decl *>> AnalyzedBody;
+  if (S.getLangOpts().SafeCXX)
+    AnalyzedBody.emplace(S.safeC().AnalyzedBody, D);
 
   // We avoid doing analysis-based warnings when there are errors for
   // two reasons:
@@ -3826,11 +4121,12 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   if (shouldSkipAnalysisForDecl(S, D))
     return;
 
-  if (S.hasUncompilableErrorOccurred()) {
+  if (S.hasUncompilableErrorOccurred() && !S.safeC().flowChecked(S, D)) {
     // Flush out any possibly unreachable diagnostics.
     flushDiagnostics(S, fscope);
     return;
   }
+  AnalysisErrorsAreSafetyErrors CountAsSafety(S);
 
   const Stmt *Body = D->getBody();
   assert(Body);
@@ -3859,17 +4155,17 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   // appropriately.  This is essentially a layering violation.
   if (P.enableCheckUnreachable || P.enableThreadSafetyAnalysis ||
       P.enableConsumedAnalysis || EnableLifetimeSafetyAnalysis) {
-    // Unreachable code analysis and thread safety require a linearized CFG.
+    // These analyses require a linearized CFG with all statements visible.
     AC.getCFGBuildOptions().setAllAlwaysAdd();
   } else {
     AC.getCFGBuildOptions()
-      .setAlwaysAdd(Stmt::BinaryOperatorClass)
-      .setAlwaysAdd(Stmt::CompoundAssignOperatorClass)
-      .setAlwaysAdd(Stmt::BlockExprClass)
-      .setAlwaysAdd(Stmt::CStyleCastExprClass)
-      .setAlwaysAdd(Stmt::DeclRefExprClass)
-      .setAlwaysAdd(Stmt::ImplicitCastExprClass)
-      .setAlwaysAdd(Stmt::UnaryOperatorClass);
+        .setAlwaysAdd(Stmt::BinaryOperatorClass)
+        .setAlwaysAdd(Stmt::CompoundAssignOperatorClass)
+        .setAlwaysAdd(Stmt::BlockExprClass)
+        .setAlwaysAdd(Stmt::CStyleCastExprClass)
+        .setAlwaysAdd(Stmt::DeclRefExprClass)
+        .setAlwaysAdd(Stmt::ImplicitCastExprClass)
+        .setAlwaysAdd(Stmt::UnaryOperatorClass);
   }
   if (EnableLifetimeSafetyAnalysis)
     AC.getCFGBuildOptions().AddLifetime = true;
@@ -3927,6 +4223,10 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
     Reporter.emitDiagnostics();
   }
 
+  // Nullability safety runs separately as a TU-level analysis in call-graph
+  // order (see NullabilitySafetyTUAnalysis), so inferring a nonnull return
+  // from a callee's body works regardless of source order.
+
   // Check for violations of consumed properties.
   if (P.enableConsumedAnalysis) {
     consumed::ConsumedWarningsHandler WarningHandler(S);
@@ -3934,7 +4234,10 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
     Analyzer.run(AC);
   }
 
-  if (!Diags.isIgnored(diag::warn_uninit_var, D->getBeginLoc()) ||
+  // Under -fsafe-c the analysis always runs: its findings are errors that
+  // -Wno-uninitialized must not be able to switch off.
+  if (S.getLangOpts().SafeC ||
+      !Diags.isIgnored(diag::warn_uninit_var, D->getBeginLoc()) ||
       !Diags.isIgnored(diag::warn_sometimes_uninit_var, D->getBeginLoc()) ||
       !Diags.isIgnored(diag::warn_maybe_uninit_var, D->getBeginLoc()) ||
       !Diags.isIgnored(diag::warn_uninit_const_reference, D->getBeginLoc()) ||
@@ -3960,14 +4263,29 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
     }
   }
 
-  if (EnableLifetimeSafetyAnalysis) {
-    if (AC.getCFG()) {
+  // Safe C++ checks borrows on a CFG of its own with the edges into catch
+  // handlers, so a change in a try block reaches a use in its handler. The
+  // other warnings keep the usual CFG (with these edges -Wreturn-type sees
+  // paths that do not exist).
+  std::optional<AnalysisDeclContext> SafeCXXAC;
+  if (S.getLangOpts().SafeCXX) {
+    SafeCXXAC.emplace(/*AnalysisDeclContextManager=*/nullptr, D);
+    SafeCXXAC->getCFGBuildOptions() = AC.getCFGBuildOptions();
+    SafeCXXAC->getCFGBuildOptions().AddEHEdges = true;
+    SafeCXXAC->getCFGBuildOptions().EveryElementInTryThrows = true;
+  }
+  AnalysisDeclContext &BorrowAC = SafeCXXAC ? *SafeCXXAC : AC;
+  if (EnableLifetimeSafetyAnalysis &&
+      !(S.getLangOpts().SafeCXX && SafeCXXIsUnsafeFunction(D))) {
+    if (BorrowAC.getCFG()) {
       lifetimes::LifetimeSafetySemaHelperImpl LifetimeSafetySemaHelper(S);
       lifetimes::runLifetimeSafetyAnalysis(
-          AC, &LifetimeSafetySemaHelper, lifetimes::GetLifetimeSafetyOpts(S, D),
-          LSStats, S.CollectStats);
+          BorrowAC, &LifetimeSafetySemaHelper,
+          lifetimes::GetLifetimeSafetyOpts(S, D), LSStats, S.CollectStats);
     }
   }
+  if (S.getLangOpts().SafeCXX)
+    SafeCXXCheckFunction(S, D, BorrowAC);
   // Check for violations of "called once" parameter properties.
   if (S.getLangOpts().ObjC && !S.getLangOpts().CPlusPlus &&
       shouldAnalyzeCalledOnceParameters(Diags, D->getBeginLoc())) {
@@ -4008,9 +4326,14 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
         checkThrowInNonThrowingFunc(S, FD, AC);
 
   /*TO_UPSTREAM(BoundsSafety) ON*/
+  // Safe C keeps analyzing after errors, but only bodies that had none of
+  // their own: error recovery can leave a dependent _Generic in a body that
+  // this walk is not written for (issue #254).
   if (S.getLangOpts().BoundsSafety &&
-      !Diags.isIgnored(diag::warn_bounds_safety_conv_single_to_implicit_indexable,
-                       D->getBeginLoc())) {
+      !(S.hasUncompilableErrorOccurred() && !S.safeC().flowChecked(S, D)) &&
+      !Diags.isIgnored(
+          diag::warn_bounds_safety_conv_single_to_implicit_indexable,
+          D->getBeginLoc())) {
     BoundsSafetySuggestionReporter Reporter(S);
     checkBoundsSafetySuggestions(D, Reporter, S);
   }

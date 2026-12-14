@@ -1418,8 +1418,17 @@ static void CollectARMPACBTIOptions(const ToolChain &TC, const ArgList &Args,
                      ? Args.getLastArg(options::OPT_msign_return_address_EQ,
                                        options::OPT_mbranch_protection_EQ)
                      : Args.getLastArg(options::OPT_mbranch_protection_EQ);
+  // Safe C and Safe C++ (aarch64 Linux): signed return addresses and branch
+  // targets by default. Checked code cannot write a code pointer; this limits
+  // what a bug in unchecked code (legacy files, __unsafe members) can do with
+  // one. Linux loaders ignore the BTI note on objects that lack it.
+  bool SafeDefault = isAArch64 && Triple.isOSLinux() &&
+                     (Args.hasFlagNoClaim(options::OPT_fsafe_c,
+                                          options::OPT_fno_safe_c, false) ||
+                      Args.hasFlagNoClaim(options::OPT_fsafe_cxx,
+                                          options::OPT_fno_safe_cxx, false));
   if (!A) {
-    if (Triple.isOSOpenBSD() && isAArch64) {
+    if ((Triple.isOSOpenBSD() && isAArch64) || SafeDefault) {
       CmdArgs.push_back("-msign-return-address=non-leaf");
       CmdArgs.push_back("-msign-return-address-key=a_key");
       CmdArgs.push_back("-mbranch-target-enforce");
@@ -3846,8 +3855,13 @@ static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
       !EffectiveTriple.isRISCV() && !EffectiveTriple.isLoongArch())
     return;
 
-  Args.addOptInFlag(CmdArgs, options::OPT_fstack_clash_protection,
-                    options::OPT_fno_stack_clash_protection);
+  // Safe C: a frame bigger than the guard page could step over it into
+  // another mapping; probing makes deep recursion stop at the guard.
+  if (Args.hasFlag(options::OPT_fstack_clash_protection,
+                   options::OPT_fno_stack_clash_protection,
+                   Args.hasFlag(options::OPT_fsafe_c, options::OPT_fno_safe_c,
+                                false)))
+    CmdArgs.push_back("-fstack-clash-protection");
 }
 
 static void RenderTrivialAutoVarInitOptions(const Driver &D,
@@ -7720,6 +7734,14 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
     if (Arg *SA = Args.getLastArg(options::OPT_mcf_branch_label_scheme_EQ))
       CmdArgs.push_back(Args.MakeArgString(Twine("-mcf-branch-label-scheme=") +
                                            SA->getValue()));
+  } else if (Triple.isOSLinux() && Triple.getArch() == llvm::Triple::x86_64 &&
+             (Args.hasFlagNoClaim(options::OPT_fsafe_c, options::OPT_fno_safe_c,
+                                  false) ||
+              Args.hasFlagNoClaim(options::OPT_fsafe_cxx,
+                                  options::OPT_fno_safe_cxx, false))) {
+    // Safe C and Safe C++: Intel CET (endbr64 branch targets, shadow stack
+    // compatible) by default, for the same reason as PAC/BTI on aarch64.
+    CmdArgs.push_back("-fcf-protection=full");
   } else if (Triple.isOSOpenBSD() && Triple.getArch() == llvm::Triple::x86_64) {
     // Emit IBT endbr64 instructions by default
     CmdArgs.push_back("-fcf-protection=branch");
@@ -8226,10 +8248,94 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
                      options::OPT_fno_assume_sane_operator_new);
 
   /*TO_UPSTREAM(BoundsSafety) ON*/
-  // -fbounds-safety is off by default.
-  if (Arg *A = Args.getLastArg(options::OPT_fbounds_safety,
-                               options::OPT_fno_bounds_safety)) {
-    if (A->getOption().matches(options::OPT_fbounds_safety)) {
+  // -fbounds-safety is off by default; -fsafe-c turns it on unless
+  // -fno-bounds-safety is given.
+  const bool SafeC =
+      Args.hasFlag(options::OPT_fsafe_c, options::OPT_fno_safe_c, false);
+  // -fno-safe-c after -fsafe-c would silently drop every check; a build that
+  // asked for Safe C anywhere gets it or an error.
+  if (Args.hasArg(options::OPT_fsafe_c))
+    if (const Arg *A = Args.getLastArg(options::OPT_fno_safe_c))
+      D.Diag(diag::err_drv_argument_not_allowed_with)
+          << A->getAsString(Args) << "-fsafe-c";
+  // Safe C cannot be weakened from the command line; the only escape is an
+  // __unsafe region in the source, which a reviewer can see.
+  if (SafeC) {
+    for (const Arg *A : Args.filtered(
+             options::OPT_fno_bounds_safety,
+             options::OPT_fno_nullability_safety,
+             // Each of these turns a trap into a call or removes a check.
+             options::OPT_ftrap_function_EQ,
+             options::OPT_fbounds_safety_soft_traps_EQ,
+             options::OPT_fno_bounds_safety_bringup_missing_checks,
+             options::OPT_fno_bounds_safety_bringup_missing_checks_EQ,
+             options::OPT_fno_nullability_libc_nullable_returns,
+             options::OPT_fno_nullability_libc_nonnull_params))
+      D.Diag(diag::err_drv_argument_not_allowed_with)
+          << A->getAsString(Args) << "-fsafe-c";
+    if (const Arg *A = Args.getLastArg(options::OPT_ftrivial_auto_var_init))
+      if (StringRef(A->getValue()) != "zero")
+        D.Diag(diag::err_drv_argument_not_allowed_with)
+            << A->getAsString(Args) << "-fsafe-c";
+    // -Xclang values reach cc1 after the flags -fsafe-c adds, so the last one
+    // would win; reject the ones that undo Safe C.
+    for (const Arg *A : Args.filtered(options::OPT_Xclang)) {
+      StringRef V = A->getValue();
+      // By what it turns off, not one spelling: -fno-bounds-attributes and
+      // -fno-experimental-bounds-safety are aliases (model audit 2026-11-30).
+      if ((V.starts_with("-fno-") &&
+           (V.contains("bounds") || V.contains("nullab") ||
+            V.contains("safe-c") || V.contains("ptrcheck"))) ||
+          V.starts_with("-fnullability-default=") ||
+          V.starts_with("-ftrivial-auto-var-init=") ||
+          V.starts_with("-fno-sanitize") ||
+          V.starts_with("-fsanitize-recover") ||
+          V.starts_with("-ftrap-function") ||
+          V.starts_with("-fbounds-safety-soft-traps") || V == "-fno-safe-c" ||
+          V == "-fno-wrapv" || V == "-fno-const-strings")
+        D.Diag(diag::err_drv_argument_not_allowed_with)
+            << ("-Xclang " + V).str() << "-fsafe-c";
+    }
+    // The -safe-c-* cl::opts are compiler-developer switches (cc1 tests use
+    // them to isolate one rule); from the driver they would be a quiet way to
+    // turn a rule set off, so only turning one on is allowed.
+    auto WeakensSafeC = [](StringRef V) {
+      if (!V.consume_front("-safe-c-") || V == "ownership=false")
+        return false;
+      return !V.ends_with("=true") && !V.ends_with("=1");
+    };
+    // Ownership is checked on ClangIR (SafeCOwnership.cpp). For a file that
+    // does not follow those rules yet, '-mllvm -safe-c-ownership=false' leaves
+    // every other check on.
+    if (llvm::none_of(Args.filtered(options::OPT_mllvm), [](const Arg *A) {
+          return StringRef(A->getValue()).starts_with("-safe-c-ownership");
+        })) {
+      CmdArgs.push_back("-mllvm");
+      CmdArgs.push_back("-safe-c-ownership=true");
+    }
+    for (const Arg *A : Args.filtered(options::OPT_mllvm))
+      if (WeakensSafeC(A->getValue()))
+        D.Diag(diag::err_drv_argument_not_allowed_with)
+            << ("-mllvm " + StringRef(A->getValue())).str() << "-fsafe-c";
+    {
+      bool AfterMllvm = false;
+      for (const Arg *A : Args.filtered(options::OPT_Xclang)) {
+        StringRef V = A->getValue();
+        if (AfterMllvm && WeakensSafeC(V))
+          D.Diag(diag::err_drv_argument_not_allowed_with)
+              << ("-Xclang -mllvm -Xclang " + V).str() << "-fsafe-c";
+        AfterMllvm = V == "-mllvm";
+      }
+    }
+    if (const Arg *A = Args.getLastArg(options::OPT_fnullability_default_EQ))
+      if (StringRef(A->getValue()) != "nonnull")
+        D.Diag(diag::err_drv_argument_not_allowed_with)
+            << A->getAsString(Args) << "-fsafe-c";
+  }
+  {
+    Arg *A = Args.getLastArg(options::OPT_fbounds_safety,
+                             options::OPT_fno_bounds_safety);
+    if (A ? A->getOption().matches(options::OPT_fbounds_safety) : SafeC) {
       CmdArgs.push_back("-fbounds-safety");
       auto Iter = Args.filtered(options::OPT_mllvm);
       bool HasBoundsCheckOpt = std::any_of(Iter.begin(), Iter.end(), [](const Arg *A) {
@@ -8406,6 +8512,106 @@ void Clang::ConstructJob(Compilation &C, const JobAction &Job,
 
   Args.addOptInFlag(CmdArgs, options::OPT_fapple_pragma_pack,
                     options::OPT_fno_apple_pragma_pack);
+
+  if (SafeC) {
+    CmdArgs.push_back("-fsafe-c");
+    // Every Safe C annotation comes from safec.h (which pulls in ptrcheck.h);
+    // Safe C code should not need to include it.
+    // By full path: -include searches the current directory first, so a
+    // project's own (vendored or unrelated) safec.h would be used instead.
+    SmallString<128> SafeCHeader(D.ResourceDir);
+    llvm::sys::path::append(SafeCHeader, "include", "safec.h");
+    CmdArgs.push_back("-include");
+    CmdArgs.push_back(Args.MakeArgString(SafeCHeader));
+    // libc's _FORTIFY_SOURCE macros replace memcpy and friends with
+    // __builtin___*_chk calls, which skip the bounds-annotated prototypes:
+    // Safe C's own check would never run, only libc's (when fortify is on).
+    // Safe C checks every such call itself, so turn fortify off.
+    CmdArgs.push_back("-U_FORTIFY_SOURCE");
+    CmdArgs.push_back("-D_FORTIFY_SOURCE=0");
+    // Integer UB the way Rust release builds handle it: signed overflow wraps
+    // (defined, nearly free); division by zero, INT_MIN / -1 (the only
+    // signed-integer-overflow check left under -fwrapv) and oversized shift
+    // amounts trap. Left-shifting a negative value is not trapped: Rust
+    // allows it and -fwrapv code generation does not exploit it.
+    // Locals the uninitialized-variables analysis does not track (arrays,
+    // structs, memory written through pointers) start zeroed, so a read before
+    // the first write is a defined zero, not undefined behavior.
+    CmdArgs.push_back("-ftrivial-auto-var-init=zero");
+    CmdArgs.push_back("-fwrapv");
+    // A loop with no side effects that never ends is not assumed to end:
+    // with the assumption, 'while (i);' compiles to nothing and the program
+    // runs into whatever code follows. Code the optimizer proves unreachable
+    // (the end of such a loop, a missing return) traps instead of falling
+    // through into the next function.
+    CmdArgs.push_back("-fno-finite-loops");
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-trap-unreachable");
+    // Probe every page of a large stack frame, so a huge local cannot jump
+    // the guard page into other memory. Passed to cc1 directly: the driver
+    // flag is limited to some targets, and AArch64 Darwin probes fine.
+    CmdArgs.push_back("-fstack-clash-protection");
+    // null: a pointer slot that is still zero (an array of pointers, a field,
+    // calloc memory) is typed nonnull but may hold null; trap on the access,
+    // including through a large offset from null. vla-bound: a VLA size that
+    // is not positive.
+    CmdArgs.push_back("-fsanitize=integer-divide-by-zero,signed-integer-"
+                      "overflow,shift-exponent,null,vla-bound");
+    CmdArgs.push_back("-fsanitize-trap=integer-divide-by-zero,signed-integer-"
+                      "overflow,shift-exponent,null,vla-bound");
+    // String literals are const: writing one is undefined behavior.
+    CmdArgs.push_back("-fconst-strings");
+  }
+  if (Args.hasFlag(options::OPT_fsafe_cxx, options::OPT_fno_safe_cxx, false) &&
+      types::isCXX(Input.getType())) {
+    CmdArgs.push_back("-fsafe-cxx");
+    // Hardened libc++ and bounded iterators are predefined by cc1
+    // (InitPreprocessor.cpp), where the source cannot undo them.
+    // Same integer and uninitialized-memory rules as Safe C, and the same
+    // stack probes, so a large frame cannot jump the guard page.
+    CmdArgs.push_back("-fstack-clash-protection");
+    CmdArgs.push_back("-ftrivial-auto-var-init=zero");
+    CmdArgs.push_back("-fwrapv");
+    // A loop with no side effects that never ends is not assumed to end:
+    // with the assumption, 'while (i);' compiles to nothing and the program
+    // runs into whatever code follows. Code the optimizer proves unreachable
+    // (the end of such a loop, a missing return) traps instead of falling
+    // through into the next function.
+    CmdArgs.push_back("-fno-finite-loops");
+    CmdArgs.push_back("-mllvm");
+    CmdArgs.push_back("-trap-unreachable");
+    // enum: loading a value outside an enum's range (static_cast<E>(7)).
+    CmdArgs.push_back("-fsanitize=integer-divide-by-zero,signed-integer-"
+                      "overflow,shift-exponent,null,vla-bound,enum,bool");
+    CmdArgs.push_back("-fsanitize-trap=integer-divide-by-zero,signed-integer-"
+                      "overflow,shift-exponent,null,vla-bound,enum,bool");
+  }
+  // Safe C++ runs the nullability analysis too (its findings are errors, see
+  // SemaBase.cpp), but keeps raw pointers unspecified: C++ code assigns null
+  // to unannotated pointer members too often for a nonnull default.
+  const bool SafeCXXOn =
+      Args.hasFlag(options::OPT_fsafe_cxx, options::OPT_fno_safe_cxx, false) &&
+      types::isCXX(Input.getType());
+  if (SafeCXXOn)
+    if (const Arg *A = Args.getLastArg(options::OPT_fno_nullability_safety))
+      D.Diag(diag::err_drv_argument_not_allowed_with)
+          << A->getAsString(Args) << "-fsafe-cxx";
+  if (Args.hasFlag(options::OPT_fnullability_safety,
+                   options::OPT_fno_nullability_safety, SafeC || SafeCXXOn))
+    CmdArgs.push_back("-fnullability-safety");
+  // The built-in libc lists (nullable returns, nonnull parameters) are on by
+  // default, so only the -fno- forms need to be forwarded to cc1.
+  Args.addOptOutFlag(CmdArgs, options::OPT_fnullability_libc_nullable_returns,
+                     options::OPT_fno_nullability_libc_nullable_returns);
+  Args.addOptOutFlag(CmdArgs, options::OPT_fnullability_libc_nonnull_params,
+                     options::OPT_fno_nullability_libc_nonnull_params);
+  if (Arg *A = Args.getLastArg(options::OPT_fnullability_default_EQ))
+    A->render(Args, CmdArgs);
+  else if (SafeC)
+    CmdArgs.push_back("-fnullability-default=nonnull");
+  // In safe code a possibly-null dereference is a hard error, as in Rust.
+  if (SafeC)
+    CmdArgs.push_back("-Werror=nullability-safety");
 
   // Remarks can be enabled with any of the `-f.*optimization-record.*` flags.
   if (willEmitRemarks(Args) && checkRemarksOptions(D, Args, Triple))

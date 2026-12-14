@@ -3931,6 +3931,12 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       return RValue::get(nullptr);
 
     Value *ArgValue = EmitCheckedArgForAssume(E->getArg(0));
+    // Safe C and Safe C++: a false assumption traps instead of being
+    // undefined behavior. The trap still lets later code rely on the condition.
+    if (getLangOpts().SafeC || getLangOpts().SafeCXX) {
+      EmitTrapCheck(ArgValue, SanitizerHandler::BuiltinUnreachable);
+      return RValue::get(nullptr);
+    }
     Function *FnAssume = CGM.getIntrinsic(Intrinsic::assume);
     Builder.CreateCall(FnAssume, ArgValue);
     return RValue::get(nullptr);
@@ -4398,7 +4404,12 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     EmitTrapCall(Intrinsic::debugtrap);
     return RValue::get(nullptr);
   case Builtin::BI__builtin_unreachable: {
-    EmitUnreachable(E->getExprLoc());
+    // Safe C and Safe C++: reaching it traps (Rust's unreachable!) instead of
+    // being undefined behavior.
+    if (getLangOpts().SafeC || getLangOpts().SafeCXX)
+      EmitTrapCheck(Builder.getFalse(), SanitizerHandler::BuiltinUnreachable);
+    else
+      EmitUnreachable(E->getExprLoc());
 
     // We do need to preserve an insertion point.
     EmitBlock(createBasicBlock("unreachable.cont"));
@@ -5119,6 +5130,17 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     EmitArgCheck(TCK_Store, Dest, E->getArg(0), 0);
     EmitArgCheck(TCK_Load, Src, E->getArg(1), 1);
+    // Safe C: overlapping ranges are undefined for memcpy (memory round 10,
+    // memcpy(b, b + 2, 8)); trap unless one ends before the other starts.
+    if (getLangOpts().SafeC) {
+      SanitizerDebugLocation SanScope(this, {SanitizerKind::SO_Builtin},
+                                      SanitizerHandler::InvalidBuiltin);
+      Value *Ok = Builder.CreateOr(
+          EmitSafeCRangesApart(Dest.emitRawPointer(*this),
+                               Src.emitRawPointer(*this), SizeVal),
+          Builder.CreateIsNull(SizeVal));
+      EmitTrapCheck(Ok, SanitizerHandler::InvalidBuiltin);
+    }
     auto *I = Builder.CreateMemCpy(Dest, Src, SizeVal, false);
     addInstToNewSourceAtom(I, nullptr);
     if (BuiltinID == Builtin::BImempcpy ||
@@ -6200,6 +6222,89 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__addressof:
   case Builtin::BI__builtin_addressof:
     return RValue::get(EmitLValue(E->getArg(0)).getPointer(*this));
+  case Builtin::BI__builtin_safec_take: {
+    // Load the pointer, then leave null behind (and a zero count, so the
+    // struct's bounds stay true). EmitLValue evaluates the place once and
+    // keeps its bounds checks (a wide base pointer is checked as usual).
+    const Expr *Arg = E->getArg(0)->IgnoreParens();
+    LValue LV = EmitLValue(Arg);
+    // A wide (bounds-carrying) local pointer is an aggregate: copy it out
+    // whole, bounds included, then zero it.
+    if (!hasScalarEvaluationKind(Arg->getType())) {
+      // Write into the caller's slot (the variable being initialized) when
+      // it gives one; otherwise into a temporary.
+      Address Tmp = ReturnValue.isNull()
+                        ? Address(CreateMemTemp(Arg->getType(), "safec.take"))
+                        : ReturnValue.getAddress();
+      LValue TmpLV = MakeAddrLValue(Tmp, Arg->getType());
+      EmitAggregateCopy(TmpLV, LV, Arg->getType(), AggValueSlot::DoesNotOverlap);
+      EmitNullInitialization(LV.getAddress(), Arg->getType());
+      return RValue::getAggregate(Tmp);
+    }
+    llvm::Value *V = EmitLoadOfScalar(LV, E->getExprLoc());
+    EmitStoreOfScalar(llvm::Constant::getNullValue(V->getType()), LV);
+    const auto *ME = dyn_cast<MemberExpr>(Arg);
+    const auto *Field = ME ? dyn_cast<FieldDecl>(ME->getMemberDecl()) : nullptr;
+    const auto *CAT = Arg->getType()->getAs<CountAttributedType>();
+    std::optional<LValue> RecLV;
+    if (CAT && Field) {
+      // The count is a sibling field: find the record from the field's own
+      // address rather than evaluating the base again.
+      const RecordDecl *RD = Field->getParent();
+      CharUnits FieldOff = getContext().toCharUnitsFromBits(
+          getContext().getFieldOffset(Field));
+      Address RecAddr =
+          Builder.CreateConstInBoundsByteGEP(LV.getAddress().withElementType(Int8Ty),
+                                             -FieldOff)
+              .withElementType(ConvertTypeForMem(getContext().getCanonicalTagType(RD)));
+      RecLV = MakeAddrLValue(RecAddr, getContext().getCanonicalTagType(RD));
+    }
+    // Sema made the result of taking a counted pointer wide: give it the
+    // bounds its count says, read before any count is zeroed below.
+    Address Wide = Address::invalid();
+    if (CAT && !hasScalarEvaluationKind(E->getType())) {
+      const Expr *CountE = CAT->getCountExpr();
+      llvm::Value *Count;
+      if (const auto *DRE =
+              dyn_cast<DeclRefExpr>(CountE->IgnoreParenImpCasts());
+          DRE && RecLV && isa<FieldDecl>(DRE->getDecl()))
+        Count = EmitLoadOfScalar(
+            EmitLValueForField(*RecLV, cast<FieldDecl>(DRE->getDecl())),
+            E->getExprLoc());
+      else
+        Count = EmitScalarExpr(CountE);
+      Count = Builder.CreateIntCast(
+          Count, IntPtrTy,
+          CountE->getType()->isSignedIntegerOrEnumerationType());
+      llvm::Type *ElemTy =
+          CAT->isCountInBytes()
+              ? Int8Ty
+              : ConvertTypeForMem(Arg->getType()->getPointeeType());
+      llvm::Value *Upper =
+          Builder.CreateGEP(ElemTy, V, Count, "safec.take.upper");
+      // A null pointer (an _or_null field) gets null bounds whatever its count.
+      Upper = Builder.CreateSelect(Builder.CreateIsNull(V), V, Upper);
+      Wide = ReturnValue.isNull()
+                 ? Address(CreateMemTemp(E->getType(), "safec.take"))
+                 : ReturnValue.getAddress();
+      Builder.CreateStore(V, Builder.CreateStructGEP(Wide, 0));
+      Builder.CreateStore(Upper, Builder.CreateStructGEP(Wide, 1));
+      Builder.CreateStore(V, Builder.CreateStructGEP(Wide, 2));
+    }
+    // Null with any count is valid for an '_or_null' pointer, so its count is
+    // kept: fields often share one, and zeroing it would shrink the bounds of
+    // the ones not taken yet to nothing (parson frees five that share one).
+    if (CAT && RecLV && !CAT->isOrNull())
+      for (const TypeCoupledDeclRefInfo &DI : CAT->getCoupledDecls())
+        if (auto *Count = dyn_cast<FieldDecl>(DI.getDecl());
+            Count && Count->getParent() == Field->getParent())
+          EmitStoreOfScalar(
+              llvm::Constant::getNullValue(ConvertType(Count->getType())),
+              EmitLValueForField(*RecLV, Count));
+    if (Wide.isValid())
+      return RValue::getAggregate(Wide);
+    return RValue::get(V);
+  }
   case Builtin::BI__builtin_function_start:
     return RValue::get(CGM.GetFunctionStart(
         E->getArg(0)->getAsBuiltinConstantDeclRef(CGM.getContext())));

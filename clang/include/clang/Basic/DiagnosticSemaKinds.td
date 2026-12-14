@@ -11123,6 +11123,45 @@ def warn_dangling_reference_captured_by_unknown : Warning<
    "the full-expression">, InGroup<DanglingCapture>;
 
 // Diagnostics based on the Lifetime safety analysis.
+// Safe C++ (-fsafe-cxx)
+def err_safe_cxx_banned : Error<
+  "%0 is not allowed in Safe C++; %1">;
+def err_safe_cxx_use_after_move : Error<
+  "'%0' is used after it was moved from; assign it a new value first">;
+def note_safe_cxx_moved_here : Note<"moved from here">;
+def err_safe_cxx_unchecked_pointer_arg : Error<
+  "raw pointer passed to unchecked library function %0; %select{only a string "
+  "literal or a std::string's c_str() can be passed|only a string literal or a "
+  "std::string's c_str() can be passed, and not with a length; a byte buffer "
+  "goes as x.data(), x.size() of one variable x, with no cast|pass the literal "
+  "as std::string_view(\"...\")}1">;
+def err_safe_cxx_posix_pointer_arg : Error<
+  "raw pointer passed to %0 is not allowed in Safe C++; use %1 from <%2> "
+  "instead">;
+def err_lifetime_params_duplicate : Error<
+  "duplicate lifetime parameter %0">;
+def err_lifetime_field_no_params : Error<
+  "'lifetime' on a field of %0, which has no 'lifetime_params'">;
+def err_lifetime_unknown_param : Error<
+  "%0 is not a lifetime parameter of %1">;
+def err_lifetimes_target_not_class : Error<
+  "%0 is not a lifetime parameter of the result; only 'return' can be bound "
+  "here">;
+def err_lifetimes_unknown_source : Error<
+  "%0 in 'lifetimes' is not a parameter of %1%select{| or 'this'|, 'this', or a lifetime "
+  "parameter of its class}2">;
+def err_lifetimes_ambiguous_source : Error<
+  "%0 in 'lifetimes' names both a parameter and a lifetime parameter of the "
+  "class; rename the parameter">;
+def err_lifetimes_duplicate_target : Error<
+  "%0 is bound twice in 'lifetimes'">;
+def err_lifetimes_source_no_borrow : Error<
+  "%0 in 'lifetimes' cannot hold a borrow; bind a reference, pointer, view or "
+  "iterator parameter">;
+def err_lifetimes_return_in_ctor : Error<
+  "'return' cannot be bound in a constructor's 'lifetimes'; bind the class's "
+  "lifetime parameters">;
+
 def warn_lifetime_safety_use_after_scope : Warning<
    "%0 does not live long enough">,
    InGroup<LifetimeSafetyUseAfterScope>, DefaultIgnore;
@@ -11276,6 +11315,9 @@ def warn_lifetime_safety_cross_tu_this_suggestion
       DefaultIgnore;
 
 def note_lifetime_safety_suggestion_returned_here : Note<"param returned here">;
+def note_safe_cxx_make_internal_to_infer : Note<
+  "or make the function static (or put it in an anonymous namespace); "
+  "Safe C++ then takes what its result borrows from its body">;
 
 def warn_lifetime_safety_noescape_escapes
     : Warning<"parameter is marked [[clang::noescape]] but escapes">,
@@ -13347,6 +13389,162 @@ def warn_nullability_lost : Warning<
   "implicit conversion from nullable pointer %0 to non-nullable pointer "
   "type %1">,
   InGroup<NullableToNonNullConversion>, DefaultIgnore;
+def warn_safe_c_scanf_unbounded : Warning<
+  "'%%%0' without a field width can write past the end of the buffer; write "
+  "the buffer's capacity minus one as the width (for example '%%99%0' for "
+  "'char buf[100]')">,
+  InGroup<SafeCFormat>, DefaultError;
+def warn_safe_c_escape : Warning<
+  "%0 can switch off Safe C's checks; remove it, or keep it only in code "
+  "marked '__unsafe'">,
+  InGroup<SafeCEscape>, DefaultError;
+def warn_safe_c_union_pointer : Warning<
+  "accessing %0 of a union whose members have different types can read "
+  "memory as a pointer it does not hold; use a struct with a tag field that "
+  "says which member is live">,
+  InGroup<SafeCUnion>, DefaultError;
+def warn_safe_c_void_pointer_cast : Warning<
+  "converting %0 to %1 can treat memory as the wrong type">,
+  InGroup<SafeCVoidCast>, DefaultError;
+def note_safe_c_void_pointer_cast_fix : Note<
+  "keep the typed pointer instead of 'void *' (annotate the callback or API "
+  "with '__attribute__((callback(...)))'), or convert in a small function "
+  "marked '__unsafe'">;
+def warn_safe_c_string_retained : Warning<
+  "a buffer passed as a terminated string is checked for its terminator only "
+  "for the call, but %0 may keep the pointer, and a later write to the buffer "
+  "could erase the terminator; %select{|declare '%2' as a string ('const char "
+  "*__null_terminated %2') if it only ever holds strings, }1mark %0 "
+  "'_Noescape' if the function does not keep it, or pass a string the callee "
+  "can own (strdup)">,
+  InGroup<SafeCConst>, DefaultError;
+def warn_safe_c_cast_away_const : Warning<
+  "casting %0 to %1 removes 'const', so memory that must not change (a const "
+  "global, a string literal) could be written; keep 'const' on the result, or "
+  "copy the data into a writable buffer">,
+  InGroup<SafeCConst>, DefaultError;
+def warn_safe_c_int_to_pointer : Warning<
+  "converting %0 to %1 makes up an address that no bounds or lifetime check "
+  "can follow; keep the pointer instead of the integer (or an index into the "
+  "array it points into), or convert to 'void *' if only the address value is "
+  "needed">,
+  InGroup<SafeCIntToPointer>, DefaultError;
+def warn_safe_c_unchecked_param : Warning<
+  "passing %0 to %1 drops its bounds: the parameter is '__unsafe_indexable', so "
+  "%1 reads or writes through it unchecked; call a function whose parameter "
+  "declares its size (for strings: memcpy, memcmp, strlcpy, snprintf)">,
+  InGroup<SafeCUncheckedParam>, DefaultError;
+def warn_safe_c_byte_write : Warning<
+  "%select{copying %2 into|filling|reading bytes into}0 %1, which holds "
+  "pointers, can forge a pointer; %select{copy from the same type, or assign "
+  "the fields|fill with 0, which makes every pointer null|read into a "
+  "pointer-free buffer and set the pointers from it}0">,
+  InGroup<SafeCByteWrite>, DefaultError;
+def warn_safe_c_alloc_size_body : Warning<
+  "%0 is marked 'alloc_size', so callers take its result as fresh memory of "
+  "the size they passed, but this returns something else, or may be smaller; "
+  "return 'malloc(n)' of the size parameter itself ('calloc(n, m)' for two), "
+  "another 'alloc_size' function given them unchanged, or null, and never "
+  "change the size parameters">,
+  InGroup<SafeCVoidCast>, DefaultError;
+def warn_safe_c_stack_escape : Warning<
+  "storing the address of local %0 through a pointer or in a global lets it "
+  "outlive %0; return the value instead, or allocate the object with malloc "
+  "and store the pointer to that">,
+  InGroup<SafeCOwnership>, DefaultError;
+def warn_safe_c_pure_body : Warning<
+  "%select{'pure'|'const'}0 function %1 %select{writes memory other than its "
+  "own local variables|calls %3, which is not marked 'pure' or 'const'|calls "
+  "%3, which is not marked 'const'|calls through a function pointer|reads "
+  "memory through a pointer|reads the global variable %3, which can change|"
+  "accesses volatile memory}2; callers are compiled as if it %select{only "
+  "reads memory|touches no memory}0, so calls may be merged or dropped; "
+  "compute the result in local variables, or remove '%select{pure|const}0'">,
+  InGroup<SafeCPure>, DefaultError;
+def note_safe_c_pointer_cast_fix : Note<
+  "a pointer cast is allowed to 'void *', to the same type, or between types "
+  "that hold no pointers; to reinterpret the bytes, memcpy them into a "
+  "variable of the new type">;
+def warn_safe_c_unused_unsafe : Warning<
+  "%select{unsafe block|unsafe function}0 contains nothing Safe C would "
+  "reject; remove '__unsafe' so the code stays checked">,
+  InGroup<SafeCUnusedUnsafe>;
+def remark_safe_c_unsafe_region : Remark<
+  "%select{unsafe block|unsafe function}0: Safe C rules are not enforced here">,
+  InGroup<SafeCUnsafe>;
+def warn_nullability_safety_dereference : Warning<
+  "dereference of nullable pointer %0">,
+  InGroup<NullabilitySafetyDereference>;
+def warn_nullability_safety_null_init : Warning<
+  "initializing a variable of nonnull type %0 with null">,
+  InGroup<NullabilitySafetyAssignment>;
+def warn_nullability_safety_call : Warning<
+  "calling nullable function pointer %0">,
+  InGroup<NullabilitySafetyDereference>;
+def note_nullable_call_fix : Note<
+  "add a null check before calling, or annotate as '_Nonnull' if this "
+  "function pointer cannot be null">;
+def note_nullable_dereference_fix : Note<
+  "add a null check before dereferencing, or annotate as '_Nonnull' if this "
+  "pointer cannot be null">;
+def warn_nullability_safety_arithmetic : Warning<
+  "pointer arithmetic on nullable pointer %0">,
+  InGroup<NullabilitySafetyArithmetic>;
+def note_nullable_arithmetic_fix : Note<
+  "add a null check before performing arithmetic, or annotate as '_Nonnull' "
+  "if this pointer cannot be null">;
+def warn_nullability_safety_return : Warning<
+  "returning nullable pointer from function with nonnull return type">,
+  InGroup<NullabilitySafetyReturn>;
+def note_nullable_return_fix : Note<
+  "add a null check before returning, or change the return type to '_Nullable'">;
+def warn_nullability_safety_assignment : Warning<
+  "assigning nullable pointer to nonnull variable %0">,
+  InGroup<NullabilitySafetyAssignment>;
+def warn_nullability_safety_field_init : Warning<
+  "initializing nonnull member %0 with null">,
+  InGroup<NullabilitySafetyAssignment>;
+def note_nullable_field_init_fix : Note<
+  "remove '_Nonnull' if this member can be null, or remove the null initializer">;
+def warn_nullability_safety_address_argument : Warning<
+  "passing the address of %0, which may be null, to a parameter whose "
+  "pointee is nonnull">,
+  InGroup<NullabilitySafetyArgument>;
+def note_nullable_address_argument_fix : Note<
+  "add a null check before the call, or make the parameter's pointee type "
+  "'_Nullable' (for example 'int *_Nullable *')">;
+def warn_nullability_safety_slot_assignment : Warning<
+  "storing nullable pointer into %select{the pointee of|an element of}0 '%1', "
+  "which is nonnull">,
+  InGroup<NullabilitySafetyAssignment>;
+def note_nullable_slot_assignment_fix : Note<
+  "add a null check before storing, or make the pointee type '_Nullable' "
+  "(for example 'int *_Nullable *')">;
+def warn_nullability_safety_member_assignment : Warning<
+  "assigning nullable pointer to nonnull member %0">,
+  InGroup<NullabilitySafetyAssignment>;
+def note_nullable_member_assignment_fix : Note<
+  "add a null check before assigning, or remove '_Nonnull' from the member">;
+def warn_nullability_safety_member_exit : Warning<
+  "nonnull member %0 is null when the function returns">,
+  InGroup<NullabilitySafetyAssignment>;
+def note_nullable_member_exit_fix : Note<
+  "it was reset, released, or moved from on every path; assign it a value "
+  "before returning, or remove '_Nonnull' from the member">;
+def warn_nullability_safety_default_arg : Warning<
+  "nullable default argument for nonnull parameter %0">,
+  InGroup<NullabilitySafetyAssignment>;
+def note_nullable_default_arg_fix : Note<
+  "remove '_Nonnull' from the parameter, or change the default to a nonnull value">;
+def note_nullable_assignment_fix : Note<
+  "add a null check before assigning, or change the variable type to "
+  "'_Nullable'">;
+def warn_nullability_safety_argument : Warning<
+  "passing nullable pointer to nonnull parameter %select{%1|%2}0">,
+  InGroup<NullabilitySafetyArgument>;
+def note_nullable_argument_fix : Note<
+  "add a null check before the call, or change the parameter type to "
+  "'_Nullable'">;
 def warn_zero_as_null_pointer_constant : Warning<
   "zero as null pointer constant">,
   InGroup<DiagGroup<"zero-as-null-pointer-constant">>, DefaultIgnore;
@@ -13939,6 +14137,13 @@ def err_bounds_safety_counted_by_on_incomplete_type_on_var_decl : Error<
   "definition or using the '__sized_by%select{|_or_null}5' attribute"
 >;
 
+def note_safe_c_single_pointer : Note<
+  "in Safe C an unannotated pointer points to exactly one element; if %0 "
+  "points to an array, declare its length with '__counted_by(n)'">;
+def note_safe_c_terminated_subscript : Note<
+  "%0 is a string: walk it with '*p' and 'p++', or index a copy made with "
+  "'__null_terminated_to_indexable()', whose bounds end just before the "
+  "terminator">;
 def err_bounds_safety_pointer_subscript : Error<
   "array subscript on %select{single|'__terminated_by'}0 pointer %1 "
   "%select{must use a constant index of 0 to be in bounds|is not allowed}0">;
@@ -14168,7 +14373,7 @@ def warn_bounds_safety_initlist_range_partial_null : Warning<
   "%3 is initialized with a value rarely succeeds">, InGroup<BoundsSafetyInitListPartialNull>;
 
 def err_bounds_safety_dynamic_bound_init_side_effect : Error<
-  "initalizer for %select{count|size|'__counted_by' pointer|'__sized_by' pointer|'__counted_by_or_null' pointer|'__sized_by_or_null' pointer|'__ended_by' pointer|end pointer}0 with side effects is not yet supported">;
+  "initializer for %select{count|size|'__counted_by' pointer|'__sized_by' pointer|'__counted_by_or_null' pointer|'__sized_by_or_null' pointer|'__ended_by' pointer|end pointer}0 with side effects is not yet supported">;
 
 def warn_bounds_safety_struct_init_side_effect : Warning<
   "initializer %0 has a side effect; this may lead to an unexpected result "

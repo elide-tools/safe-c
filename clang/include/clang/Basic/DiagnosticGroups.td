@@ -536,6 +536,26 @@ def CXX26Compat : DiagGroup<"c++2c-compat", [DeleteIncomplete]>;
 
 def ExitTimeDestructors : DiagGroup<"exit-time-destructors">;
 def FlexibleArrayExtensions : DiagGroup<"flexible-array-extensions">;
+def NullabilitySafetyDereference : DiagGroup<"nullability-safety-dereference">;
+def NullabilitySafetyArithmetic : DiagGroup<"nullability-safety-arithmetic">;
+def NullabilitySafetyReturn : DiagGroup<"nullability-safety-return">;
+def NullabilitySafetyAssignment : DiagGroup<"nullability-safety-assignment">;
+def NullabilitySafetyArgument : DiagGroup<"nullability-safety-argument">;
+def SafeCUnsafe : DiagGroup<"safe-c-unsafe">;
+def SafeCUnusedUnsafe : DiagGroup<"unused-unsafe">;
+def SafeCOwnership : DiagGroup<"safe-c-ownership">;
+def SafeCConst : DiagGroup<"safe-c-const">;
+def SafeCVoidCast : DiagGroup<"safe-c-void-cast">;
+def SafeCFormat : DiagGroup<"safe-c-format">;
+def SafeCEscape : DiagGroup<"safe-c-escape">;
+def SafeCUnion : DiagGroup<"safe-c-union">;
+def SafeCPure : DiagGroup<"safe-c-pure">;
+def SafeCIntToPointer : DiagGroup<"safe-c-int-to-pointer">;
+def SafeCByteWrite : DiagGroup<"safe-c-byte-write">;
+def SafeCUncheckedParam : DiagGroup<"safe-c-unchecked-param">;
+def NullabilitySafety : DiagGroup<"nullability-safety", [
+  NullabilitySafetyDereference, NullabilitySafetyArithmetic, NullabilitySafetyReturn,
+  NullabilitySafetyAssignment, NullabilitySafetyArgument]>;
 def FourByteMultiChar : DiagGroup<"four-char-constants">;
 def GlobalConstructors : DiagGroup<"global-constructors"> {
  code Documentation = [{

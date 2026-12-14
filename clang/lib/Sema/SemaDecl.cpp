@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "DynamicCountPointerAssignmentAnalysis.h"
+#include "SafeCState.h"
+#include "SemaSafeCXX.h"
 #include "TreeTransform.h"
 #include "TypeLocBuilder.h"
 #include "clang/AST/ASTConsumer.h"
@@ -29,6 +31,8 @@
 #include "clang/AST/MangleNumberingContext.h"
 #include "clang/AST/NonTrivialTypeVisitor.h"
 #include "clang/AST/Randstruct.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/SafeCTypes.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/Builtins.h"
@@ -3605,6 +3609,53 @@ static bool EquivalentArrayTypes(QualType Old, QualType New,
   return Old == New;
 }
 
+static bool isNullableKind(NullabilityKind K) {
+  return K == NullabilityKind::Nullable || K == NullabilityKind::NullableResult;
+}
+
+static void checkReturnNullabilityRedecl(FunctionDecl *New,
+                                         const FunctionDecl *Old, Sema &S) {
+  auto OldN = Old->getReturnType()->getNullability();
+  auto NewN = New->getReturnType()->getNullability();
+  if (!OldN || !NewN || *OldN == *NewN)
+    return;
+  SourceLocation Loc = New->getReturnTypeSourceRange().getBegin();
+  S.Diag(Loc.isValid() ? Loc : New->getLocation(),
+         diag::warn_mismatched_nullability_attr)
+      << DiagNullabilityKind(*NewN, false) << DiagNullabilityKind(*OldN, false);
+  S.Diag(Old->getLocation(), diag::note_previous_declaration);
+}
+
+static void checkOverridingNullability(const CXXMethodDecl *New,
+                                       const CXXMethodDecl *Old, Sema &S) {
+  auto OldRet = Old->getReturnType()->getNullability();
+  auto NewRet = New->getReturnType()->getNullability();
+  if (OldRet && NewRet && *OldRet == NullabilityKind::NonNull &&
+      isNullableKind(*NewRet)) {
+    S.Diag(New->getLocation(),
+           diag::warn_conflicting_nullability_attr_overriding_ret_types)
+        << DiagNullabilityKind(*NewRet, false)
+        << DiagNullabilityKind(*OldRet, false);
+    S.Diag(Old->getLocation(), diag::note_overridden_virtual_function);
+  }
+  if (New->getNumParams() != Old->getNumParams())
+    return;
+  for (unsigned I = 0, E = New->getNumParams(); I != E; ++I) {
+    const ParmVarDecl *NewP = New->getParamDecl(I);
+    const ParmVarDecl *OldP = Old->getParamDecl(I);
+    auto OldN = OldP->getType()->getNullability();
+    auto NewN = NewP->getType()->getNullability();
+    if (OldN && NewN && isNullableKind(*OldN) &&
+        *NewN == NullabilityKind::NonNull) {
+      S.Diag(NewP->getLocation(),
+             diag::warn_conflicting_nullability_attr_overriding_param_types)
+          << DiagNullabilityKind(*NewN, false)
+          << DiagNullabilityKind(*OldN, false);
+      S.Diag(OldP->getLocation(), diag::note_overridden_virtual_function);
+    }
+  }
+}
+
 static void mergeParamDeclTypes(ParmVarDecl *NewParam,
                                 const ParmVarDecl *OldParam,
                                 Sema &S) {
@@ -4223,8 +4274,11 @@ static bool mergeFunctionDeclBoundsAttributes(FunctionDecl *New,
     BoundsSafetyPointerAttributes Attributes;
     if (auto *NewPTy = NewTy->getAs<PointerType>())
       Attributes = NewPTy->getPointerAttributes();
-    if (Attributes.isUnspecified())
-      if (auto *OldPTy = NewTy->getAs<PointerType>())
+    // An unannotated pointer takes the earlier declaration's kind, except a
+    // terminated one: mergeFunctionDeclTerminatedByAttribute merges that, and
+    // only into a pointer still unspecified.
+    if (Attributes.isUnspecified() && !OldTy->isValueTerminatedType())
+      if (auto *OldPTy = OldTy->getAs<PointerType>())
         Attributes = OldPTy->getPointerAttributes();
 
     QualType MergeTy = Self.Context.getPointerType(MergePointeeTy, Attributes);
@@ -4335,6 +4389,14 @@ static bool mergeFunctionDeclTerminatedByAttribute(FunctionDecl *New,
         << /*terminated_by_*/ 5 << 0;
     Self.Diag(OldLoc, diag::note_previous_declaration);
   };
+  // Safe C: a types file's declaration is the function's contract, and
+  // safec.h (a types file the driver includes first) comes before the libc
+  // header on glibc, whose declaration then gives its pointers the defaults,
+  // as does a program's own redeclaration ('char *getenv(const char *)'). A
+  // terminated pointer is only stricter than the plain one it replaces.
+  const bool OldIsSafeCContract =
+      Self.getLangOpts().SafeC &&
+      Self.getPreprocessor().isSafeCTypesFile(Old->getLocation());
 
   std::function<QualType(QualType, QualType, QualType, QualType)>
       mergeTerminatedByAttributes = [&](QualType NewTy, QualType OldTy,
@@ -4366,7 +4428,7 @@ static bool mergeFunctionDeclTerminatedByAttribute(FunctionDecl *New,
 
     if (!NewVTTy && OldVTTy) {
       // Take the old type attribute
-      if (NewTy->isUnspecifiedPointerType()) {
+      if (NewTy->isUnspecifiedPointerType() || OldIsSafeCContract) {
         Attributes = OldTy->getAs<PointerType>()->getPointerAttributes();
         QualType MergeTy = Ctx.getPointerType(MergePointeeTy, Attributes);
         return Ctx.getValueTerminatedType(MergeTy,
@@ -5305,6 +5367,7 @@ bool Sema::MergeCompatibleFunctionDecls(FunctionDecl *New, FunctionDecl *Old,
         mergeParamDeclAttributes(NewParam, OldParam, *this);
         mergeParamDeclTypes(NewParam, OldParam, *this);
       }
+  checkReturnNullabilityRedecl(New, Old, *this);
 
   if (getLangOpts().CPlusPlus)
     return MergeCXXFunctionDecl(New, Old, S);
@@ -5325,6 +5388,17 @@ bool Sema::MergeCompatibleFunctionDecls(FunctionDecl *New, FunctionDecl *Old,
       return false;
     }
   }
+  // Safe C: a program's redeclaration of a library function gives it the
+  // annotations (_Owned, _Nullable on the result) its system header lacks;
+  // the merged type would keep the header's. The ownership checker decides
+  // whether such a redeclaration is allowed.
+  // Only a types file's is believed (checkDeclAllowed in SemaSafeC.cpp).
+  if (getLangOpts().SafeC &&
+      getSourceManager().isInSystemHeader(Old->getLocation()) &&
+      !getSourceManager().isInSystemHeader(New->getLocation()) &&
+      Old->getType().getCanonicalType() == New->getType().getCanonicalType() &&
+      !Context.mergeTypes(Old->getType(), New->getType()).isNull())
+    return false;
 
   // Merge the function types so the we get the composite types for the return
   // and argument types. Per C11 6.2.7/4, only update the type if the old decl
@@ -7903,6 +7977,21 @@ void Sema::deduceOpenCLAddressSpace(VarDecl *Var) {
 }
 
 /* TO_UPSTREAM(BoundsSafety) ON*/
+// Safe C: the pointer kind for what a declaration in an unannotated system
+// header (glibc, musl; not Apple's SDK, which sets its own) gives the program:
+// a global such as stdout, a field, a return value (not a parameter). Unannotated, they would be
+// __unsafe_indexable, which the program cannot use at all. __single is what
+// annotated headers assume: one object, never indexed past it.
+static BoundsSafetyPointerAttributes safeCSystemAbi(Sema &S, const Decl *D) {
+  BoundsSafetyPointerAttributes A = S.CurPointerAbi;
+  // Not parameters: what a program passes to libc is checked by its own rules
+  // (terminated strings, sizes), which an unannotated parameter keeps.
+  if (S.getLangOpts().SafeC && A.isUnspecified() && !isa<ParmVarDecl>(D) &&
+      S.getSourceManager().isInSystemHeader(D->getLocation()))
+    A.setSingle();
+  return A;
+}
+
 void Sema::deduceBoundsSafetyPointerTypes(ValueDecl *Decl) {
   bool ShouldAutoBound = false;
   if (VarDecl *Var = dyn_cast<VarDecl>(Decl)) {
@@ -7910,9 +7999,27 @@ void Sema::deduceBoundsSafetyPointerTypes(ValueDecl *Decl) {
     // Unspecified local variables with global storage (e.g. static local)
     // should get the default ABI attributes.
     ShouldAutoBound = Var->isLocalVarDecl() && Var->hasLocalStorage();
+    // Safe C: an atomic local pointer keeps the one-word __single default. An
+    // automatic __bidi_indexable one (pointer plus bounds) is not atomic, and
+    // converting into it crashed when an attribute sat between the two.
+    if (getLangOpts().SafeC && Var->getType()->isAtomicType())
+      ShouldAutoBound = false;
+    // Safe C: a pointer to a struct the file only declares (a library's
+    // handle) cannot be indexed or stepped, so its
+    // bounds would be useless; and it could not be set from the __single
+    // pointer a library returns. Not void: a void * local carries the bounds
+    // memcpy and friends are checked against.
+    if (getLangOpts().SafeC && ShouldAutoBound) {
+      QualType T = Var->getType();
+      if (T->isPointerType() && !T->getPointeeType()->isVoidType() &&
+          T->getPointeeType()->isIncompleteType())
+        ShouldAutoBound = false;
+    }
   }
   Decl->setType(Context.getBoundsSafetyAutoPointerType(
-      Decl->getType(), CurPointerAbi, ShouldAutoBound));
+      Decl->getType(),
+      ShouldAutoBound ? CurPointerAbi : safeCSystemAbi(*this, Decl),
+      ShouldAutoBound));
 }
 
 static QualType deduceBoundsSafetyFuncType(Sema &S, const FunctionDecl *Decl,
@@ -7922,11 +8029,12 @@ static QualType deduceBoundsSafetyFuncType(Sema &S, const FunctionDecl *Decl,
         deduceBoundsSafetyFuncType(S, Decl, AttrTy->getModifiedType());
     QualType EquivTy =
         deduceBoundsSafetyFuncType(S, Decl, AttrTy->getEquivalentType());
-    return S.Context.getAttributedType(AttrTy->getAttrKind(), ModTy, EquivTy);
+    return S.Context.getAttributedType(AttrTy->getAttrKind(), ModTy, EquivTy,
+                                       AttrTy->getAttr());
   }
 
   QualType NewRetTy = S.Context.getBoundsSafetyAutoPointerType(
-      Decl->getReturnType(), S.CurPointerAbi,
+      Decl->getReturnType(), safeCSystemAbi(S, Decl),
       /*ShouldAutoBound=*/false);
 
   if (NewRetTy == Decl->getReturnType())
@@ -9131,6 +9239,12 @@ NamedDecl *Sema::ActOnVariableDeclarator(
   LoadExternalExtnameUndeclaredIdentifiers();
 
   if (Expr *E = D.getAsmLabel()) {
+    // Safe C: an asm label binds this declaration to any symbol, of any type,
+    // bypassing the type the rest of the program sees.
+    if (getLangOpts().SafeC && !SourceMgr.isInSystemHeader(E->getExprLoc()))
+      SafeCDiag(E->getExprLoc(), "escape-always")
+          << "an asm label"
+          << "remove it, and use the variable by its own name";
     // The parser guarantees this is a string.
     StringLiteral *SE = cast<StringLiteral>(E);
     StringRef Label = SE->getString();
@@ -10174,6 +10288,7 @@ bool Sema::AddOverriddenMethods(CXXRecordDecl *DC, CXXMethodDecl *MD) {
       if (Overridden.insert(BaseMD).second) {
         MD->addOverriddenMethod(BaseMD);
         CheckOverridingFunctionReturnType(MD, BaseMD);
+        checkOverridingNullability(MD, BaseMD, *this);
         CheckOverridingFunctionAttributes(MD, BaseMD);
         CheckOverridingFunctionExceptionSpec(MD, BaseMD);
         CheckIfOverriddenFunctionIsMarkedFinal(MD, BaseMD);
@@ -11524,6 +11639,12 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
 
   // Handle GNU asm-label extension (encoded as an attribute).
   if (Expr *E = D.getAsmLabel()) {
+    // Safe C: an asm label binds this declaration to any symbol, of any type,
+    // bypassing the type the rest of the program sees.
+    if (getLangOpts().SafeC && !SourceMgr.isInSystemHeader(E->getExprLoc()))
+      SafeCDiag(E->getExprLoc(), "escape-always")
+          << "an asm label"
+          << "remove it, and use the name the function is declared with";
     // The parser guarantees this is a string.
     StringLiteral *SE = cast<StringLiteral>(E);
     NewFD->addAttr(
@@ -11694,6 +11815,92 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
     }
   }
 
+  // Safe C: `int main(int argc, char *argv[])` (or `char **argv`) means argv
+  // has argc elements; say so in the type, so the most common main signature
+  // compiles and argv[i] is bounds-checked against argc.
+  if (getLangOpts().SafeC && getLangOpts().BoundsSafety && NewFD->isMain() &&
+      Params.size() >= 2 && Params[0]->getType()->isIntegerType() &&
+      Params[1]->getType()->isPointerType() &&
+      !Params[1]->getType()->isCountAttributedType()) {
+    ParmVarDecl *Argc = Params[0], *Argv = Params[1];
+    Expr *Count =
+        BuildDeclRefExpr(Argc, Argc->getType(), VK_LValue, Argv->getLocation());
+    // The strings in argv are terminated, and read only: const char
+    // *__null_terminated *. Any thread may be handed one (they live as long
+    // as the program), so a write would race (blind thread attack, rounds 8
+    // and 9: through helpers, memcpy, and merged pointers).
+    QualType ArgvTy = Argv->getType();
+    if (const auto *PT = ArgvTy->getAs<PointerType>();
+        PT && PT->getPointeeType()->isPointerType() &&
+        PT->getPointeeType()->getPointeeType()->isCharType() &&
+        !PT->getPointeeType()->isValueTerminatedType()) {
+      QualType CharTy = Context.getConstType(PT->getPointeeType()->getPointeeType());
+      ExprResult Term = IntegerLiteral::Create(
+          Context, llvm::APInt(Context.getIntWidth(Context.IntTy), 0),
+          Context.IntTy, Argv->getLocation());
+      CastKind TermKind = PrepareScalarCast(Term, CharTy.getUnqualifiedType());
+      Term = ImpCastExprToType(Term.get(), CharTy.getUnqualifiedType(),
+                               TermKind);
+      QualType Elem = Context.getValueTerminatedType(
+          Context.getPointerType(CharTy,
+                                 BoundsSafetyPointerAttributes::single()),
+          Term.get());
+      ArgvTy = Context.getQualifiedType(
+          Context.getPointerType(Elem, PT->getPointerAttributes()),
+          ArgvTy.getQualifiers());
+    }
+    QualType Counted = BuildCountAttributedType(ArgvTy, Count);
+    if (const auto *CAT = Counted->getAs<CountAttributedType>()) {
+      Argv->setType(Counted);
+      AttachDependerDeclsAttr(Argv, CAT, /*Level=*/0);
+      if (const auto *FPT = NewFD->getType()->getAs<FunctionProtoType>()) {
+        SmallVector<QualType, 4> ParamTys(FPT->param_types());
+        ParamTys[1] = Counted;
+        NewFD->setType(Context.getFunctionType(FPT->getReturnType(), ParamTys,
+                                               FPT->getExtProtoInfo()));
+      }
+    }
+  }
+  // main's argument strings written out in full must say they are read only
+  // (the forms above are made so): 'const char *__null_terminated _Static
+  // const *__counted_by(argc) argv' (round 9: z14-z72 wrote them).
+  if (getLangOpts().SafeC && NewFD->isMain())
+    for (unsigned I = 1; I < Params.size(); ++I)
+        if (const auto *PT = Params[I]->getType()->getAs<PointerType>();
+            PT && PT->getPointeeType()->isPointerType()) {
+          QualType C = PT->getPointeeType()->getPointeeType();
+          // (A plain 'char **' is made const below; any annotated spelling
+          // says so itself.)
+          if (C->isCharType() && !C.isConstQualified() &&
+              (Params[I]->getType()->isCountAttributedType() ||
+               !isa<PointerType>(PT->getPointeeType().getTypePtr())))
+            SafeCDiag(Params[I]->getLocation(), "main-args-const") << Params[I];
+        }
+  // main's later parameters, envp and Apple's fourth: their strings are read
+  // only too (round 8, y92; round 10, q52).
+  for (unsigned I = 2; getLangOpts().SafeC && NewFD->isMain() && I < Params.size(); ++I)
+    if (const auto *EP = Params[I]->getType()->getAs<PointerType>();
+        EP && isa<PointerType>(EP->getPointeeType().getTypePtr()) &&
+        EP->getPointeeType()->getPointeeType()->isCharType() &&
+        !EP->getPointeeType()->getPointeeType().isConstQualified()) {
+      QualType Inner = EP->getPointeeType();
+      const auto *IP = Inner->getAs<PointerType>();
+      QualType NewInner = Context.getQualifiedType(
+          Context.getPointerType(Context.getConstType(IP->getPointeeType()),
+                                 IP->getPointerAttributes()),
+          Inner.getQualifiers());
+      QualType NewEnvp = Context.getQualifiedType(
+          Context.getPointerType(NewInner, EP->getPointerAttributes()),
+          Params[I]->getType().getQualifiers());
+      Params[I]->setType(NewEnvp);
+      if (const auto *FPT = NewFD->getType()->getAs<FunctionProtoType>()) {
+        SmallVector<QualType, 4> ParamTys(FPT->param_types());
+        ParamTys[I] = NewEnvp;
+        NewFD->setType(Context.getFunctionType(FPT->getReturnType(), ParamTys,
+                                               FPT->getExtProtoInfo()));
+      }
+    }
+
   if (getLangOpts().BoundsSafety) {
     // This is a good place to make sure that no array parameter has decayed
     // to a __single pointer. Annoyingly, we can't do this when parameters are
@@ -11831,6 +12038,7 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
     assert((NewFD->isInvalidDecl() || !D.isRedeclaration() ||
             Previous.getResultKind() != LookupResultKind::FoundOverloaded) &&
            "previous declaration set still overloaded");
+
 
     // Diagnose no-prototype function declarations with calling conventions that
     // don't support variadic calls. Only do this in C and do it after merging
@@ -15002,6 +15210,44 @@ void Sema::DiagnoseUniqueObjectDuplication(const VarDecl *VD) {
   }
 }
 
+/// Under -fnullability-default=nonnull an unannotated pointer variable with
+/// static storage (file scope or a static local) means _Nonnull. Such a
+/// variable starts out null unless it has an initializer, so it must be
+/// initialized with a non-null value, as Rust requires for a static.
+static bool unannotatedStaticPointerIsNonnull(Sema &S, const VarDecl *VD) {
+  if (!S.getLangOpts().NullabilitySafety ||
+      S.getLangOpts().getNullabilityDefault() != NullabilityKind::NonNull)
+    return false;
+  if (!VD->hasGlobalStorage() || !VD->getType()->isPointerType())
+    return false;
+  if (auto K = VD->getType()->getNullability();
+      K && *K != NullabilityKind::Unspecified)
+    return false;
+  return !S.getSourceManager().isInSystemHeader(VD->getLocation());
+}
+
+/// Safe C: whether \p E hands its caller a new owner: a call whose result
+/// is '_Owned' (by its declaration, a types file or the C library table), or
+/// '_Take(...)'. Casts between pointer types keep it ('(char *)malloc(n)').
+static bool isSafeCFreshOwner(const Expr *E) {
+  E = E->IgnoreParenCasts();
+  while (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+    if (!OVE->getSourceExpr())
+      break;
+    E = OVE->getSourceExpr()->IgnoreParenCasts();
+  }
+  if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E))
+    return isSafeCFreshOwner(MSE->getWrappedExpr());
+  if (const auto *PPE = dyn_cast<BoundsSafetyPointerPromotionExpr>(E))
+    return isSafeCFreshOwner(PPE->getPointer());
+  const auto *CE = dyn_cast<CallExpr>(E);
+  if (!CE)
+    return false;
+  if (CE->getBuiltinCallee() == Builtin::BI__builtin_safec_take)
+    return true;
+  return safec::returnsOwner(CE->getDirectCallee());
+}
+
 void Sema::AddInitializerToDecl(Decl *RealDecl, Expr *Init, bool DirectInit) {
   llvm::scope_exit ResetDeclForInitializer([this]() {
     if (!this->ExprEvalContexts.empty())
@@ -15026,6 +15272,54 @@ void Sema::AddInitializerToDecl(Decl *RealDecl, Expr *Init, bool DirectInit) {
   }
 
   VarDecl *VDecl = dyn_cast<VarDecl>(RealDecl);
+
+  // Safe C: an unannotated local initialized from a terminated string becomes
+  // a terminated string itself (char *s = strdup(x)), instead of a bounded
+  // pointer that would need a scan for the terminator. Only a plain written
+  // pointer type is adopted, so explicit annotations still win.
+  if (getLangOpts().SafeC && getLangOpts().BoundsSafety && VDecl && Init &&
+      VDecl->isLocalVarDecl() && VDecl->hasLocalStorage() &&
+      VDecl->getTypeSourceInfo() && !Init->isTypeDependent())
+    if (QualType Written = VDecl->getTypeSourceInfo()->getType();
+        Written->getAs<PointerType>() && !Written->isBoundsAttributedType() &&
+        !Written->isValueTerminatedType() &&
+        Written->getAs<PointerType>()->getPointerAttributes().isUnspecified())
+      if (QualType InitTy = Init->IgnoreParens()->getType();
+          // (A terminated array, char g[__null_terminated 4], has no
+          // pointee yet; it decays to a terminated pointer on its own.)
+          InitTy->isPointerType() && InitTy->isValueTerminatedType() &&
+          Context.hasSameUnqualifiedType(
+              Written->getPointeeType().getUnqualifiedType(),
+              InitTy->getPointeeType().getUnqualifiedType()) &&
+          Written->getPointeeType().getQualifiers() ==
+              InitTy->getPointeeType().getQualifiers())
+      {
+        // The local's written nullability wins over the initializer's.
+        QualType NewTy = InitTy.getUnqualifiedType();
+        if (auto N = Written->getNullability()) {
+          AttributedType::stripOuterNullability(NewTy);
+          NewTy = Context.getAttributedType(*N, NewTy, NewTy);
+        }
+        VDecl->setType(
+            Context.getQualifiedType(NewTy, VDecl->getType().getQualifiers()));
+      }
+  // Safe C: an unannotated local pointer initialized from a fresh owner (a
+  // call that returns one, or '_Take(...)') is that owner, exactly as if
+  // '_Owned' were written, so every ownership check after it is unchanged.
+  // Not from another variable: 'char *d = c' could be a move or a borrow, and
+  // a silent move there would surprise; that one stays explicit (issue #1).
+  if (getLangOpts().SafeC && VDecl && Init && VDecl->isLocalVarDecl() &&
+      VDecl->hasLocalStorage() && VDecl->getTypeSourceInfo() &&
+      !Init->isTypeDependent() && VDecl->getType()->isPointerType() &&
+      !VDecl->getType()->isFunctionPointerType() &&
+      safec::pointerKind(VDecl->getTypeSourceInfo()->getType()).empty() &&
+      safec::pointerKind(VDecl->getType()).empty() && isSafeCFreshOwner(Init)) {
+    QualType T = VDecl->getType();
+    auto *A = AnnotateTypeAttr::CreateImplicit(Context, "safec_owned", nullptr, 0);
+    QualType Bare = T.getUnqualifiedType();
+    VDecl->setType(Context.getQualifiedType(
+        Context.getAttributedType(A, Bare, Bare), T.getQualifiers()));
+  }
   if (!VDecl) {
     assert(!isa<FieldDecl>(RealDecl) && "field init shouldn't get here");
     Diag(RealDecl->getLocation(), diag::err_illegal_initializer);
@@ -15261,6 +15555,29 @@ void Sema::AddInitializerToDecl(Decl *RealDecl, Expr *Init, bool DirectInit) {
     }
 
     Init = Result.getAs<Expr>();
+
+    // Skip discarded `if constexpr` branches, which are parsed in a
+    // discarded-statement evaluation context: a null initializer there never
+    // runs. The flow analysis doesn't see these branches because they aren't
+    // in the CFG, but this type-based check has to test for them explicitly.
+    if (VDecl && Init && getLangOpts().NullabilitySafety &&
+        !ExprEvalContexts.empty() &&
+        !ExprEvalContexts.back().isDiscardedStatementContext()) {
+      QualType VDeclType = VDecl->getType();
+      NullabilityKindOrNone Nullability = VDeclType->getNullability();
+      if (unannotatedStaticPointerIsNonnull(*this, VDecl))
+        Nullability = NullabilityKind::NonNull;
+      if (Nullability) {
+        if (*Nullability == NullabilityKind::NonNull) {
+          if (Init->isNullPointerConstant(Context,
+                                          Expr::NPC_ValueDependentIsNotNull)) {
+            Diag(Init->getBeginLoc(), diag::warn_nullability_safety_null_init)
+                << VDeclType << Init->getSourceRange();
+          }
+        }
+      }
+    }
+
     IsParenListInit = !InitSeq.steps().empty() &&
                       InitSeq.step_begin()->Kind ==
                           InitializationSequence::SK_ParenthesizedListInit;
@@ -15589,10 +15906,21 @@ void Sema::ActOnUninitializedDecl(Decl *RealDecl) {
   if (VarDecl *Var = dyn_cast<VarDecl>(RealDecl)) {
     QualType Type = Var->getType();
 
+    // Safe C: a jump over this declaration skips the zero fill a local gets
+    // there, so the jump checker looks at it (JumpDiagnostics.cpp).
+    if (getLangOpts().SafeC && Var->hasLocalStorage())
+      setFunctionHasBranchProtectedScope();
+
     /* TO_UPSTREAM(BoundsSafety) ON*/
     if (getLangOpts().BoundsSafety)
       CheckValueTerminatedUninitialized(Var);
     /* TO_UPSTREAM(BoundsSafety) OFF*/
+
+    // A non-null static pointer with no initializer starts out null. An
+    // extern declaration has its initializer elsewhere.
+    if (!Var->hasExternalStorage() &&
+        unannotatedStaticPointerIsNonnull(*this, Var))
+      Diag(Var->getLocation(), diag::warn_nullability_safety_null_init) << Type;
 
     if (Type.getDesugaredType(Context) == Context.AMDGPUFeaturePredicateTy) {
       Diag(Var->getLocation(),
@@ -15745,6 +16073,11 @@ void Sema::ActOnUninitializedDecl(Decl *RealDecl) {
       if (Context.getTargetInfo().allowDebugInfoForExternalRef() &&
           !Var->isInvalidDecl())
         ExternalDeclarations.push_back(Var);
+
+      // An extern or in-class declaration names the same object its
+      // definition does, which may sit in a file Safe C++ never checks.
+      if (getLangOpts().SafeCXX && !Var->isTemplated() && !Var->isInvalidDecl())
+        SafeCXXCheckVar(*this, Var);
 
       return;
 
@@ -16043,6 +16376,9 @@ void Sema::addLifetimeBoundToImplicitThis(CXXMethodDecl *MD) {
 void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
   if (var->isInvalidDecl()) return;
 
+  if (getLangOpts().SafeCXX && !var->isTemplated())
+    SafeCXXCheckVar(*this, var);
+
   CUDA().MaybeAddConstantAttr(var);
 
   if (getLangOpts().OpenCL) {
@@ -16249,6 +16585,9 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
       HasConstInit = var->checkForConstantInitialization(Notes);
     }
 
+    if (getLangOpts().SafeCXX && !var->isTemplated() && !var->isInvalidDecl())
+      SafeCXXCheckStaticTable(*this, var);
+
     if (HasConstInit) {
       // FIXME: Consider replacing the initializer with a ConstantExpr.
     } else if (var->isConstexpr()) {
@@ -16431,7 +16770,115 @@ void Sema::CheckThreadLocalForLargeAlignment(VarDecl *VD) {
   }
 }
 
+/// RD holds a pthread mutex, which must start as PTHREAD_MUTEX_INITIALIZER.
+static bool holdsPthreadMutex(const RecordDecl *RD, unsigned Depth = 0) {
+  if (!RD || !RD->getDefinition() || Depth > 4)
+    return false;
+  for (const FieldDecl *F : RD->getDefinition()->fields()) {
+    QualType T = F->getType();
+    if (const auto *TT = T->getAs<TypedefType>();
+        TT && TT->getDecl()->getName() == "pthread_mutex_t")
+      return true;
+    if (holdsPthreadMutex(T->getAsRecordDecl(), Depth + 1))
+      return true;
+  }
+  return false;
+}
+/// Each lock in E is written as MUTEX_INIT (or PTHREAD_MUTEX_INITIALIZER):
+/// '{0}' is no lock on macOS, and '{{1}}' is none anywhere (round 4: u27,
+/// u44, u46, u47). An array of locks lists one per element.
+static bool lockInitialized(Sema &S, const Expr *E, unsigned Depth = 0) {
+  E = E->IgnoreParenImpCasts();
+  if (Depth > 8)
+    return false;
+  if (const auto *ILE = dyn_cast<InitListExpr>(E);
+      ILE && ILE->getType()->isArrayType()) {
+    const auto *AT = S.Context.getAsConstantArrayType(ILE->getType());
+    if (!AT || ILE->getNumInits() != AT->getZExtSize())
+      return false;
+    return llvm::all_of(ILE->inits(), [&](const Expr *I) {
+      return lockInitialized(S, I, Depth + 1);
+    });
+  }
+  SourceManager &SM = S.getSourceManager();
+  bool Named = false;
+  for (SourceLocation L = E->getBeginLoc(); L.isMacroID() && !Named;
+       L = SM.getImmediateMacroCallerLoc(L)) {
+    StringRef Name = Lexer::getImmediateMacroName(L, SM, S.getLangOpts());
+    Named = Name == "MUTEX_INIT" || Name == "PTHREAD_MUTEX_INITIALIZER";
+  }
+  if (!Named)
+    return false;
+  // The name alone is not enough: a redefined macro spells any bytes (blind
+  // thread round 12, '{{0}}' locks nothing on macOS). The value must be the
+  // system's: Darwin's signature then zeros, elsewhere all zeros.
+  SmallVector<const Expr *, 8> Leaves;
+  std::function<void(const Expr *)> Walk = [&](const Expr *X) {
+    X = X->IgnoreParenImpCasts();
+    if (const auto *IL = dyn_cast<InitListExpr>(X)) {
+      for (const Expr *I : IL->inits())
+        Walk(I);
+      return;
+    }
+    if (!isa<ImplicitValueInitExpr>(X))
+      Leaves.push_back(X);
+  };
+  Walk(E);
+  bool Darwin = S.Context.getTargetInfo().getTriple().isOSDarwin();
+  for (unsigned I = 0; I != Leaves.size(); ++I) {
+    Expr::EvalResult R;
+    if (Leaves[I]->isValueDependent() ||
+        !Leaves[I]->EvaluateAsInt(R, S.Context))
+      return false;
+    uint64_t Want = Darwin && I == 0 ? 0x32AAABA7 : 0;
+    if (R.Val.getInt().getZExtValue() != Want)
+      return false;
+  }
+  return !Darwin || !Leaves.empty();
+}
+
 void Sema::FinalizeDeclaration(Decl *ThisDecl) {
+  if (getLangOpts().SafeCXX)
+    if (const auto *VD = dyn_cast_or_null<VarDecl>(ThisDecl))
+      SafeCXXCheckGlobalInit(*this, VD);
+  if (getLangOpts().SafeC && ThisDecl && isa<VarDecl>(ThisDecl)) {
+    // Locals are checked with their function body.
+    auto *VD = cast<VarDecl>(ThisDecl);
+    if (VD->hasGlobalStorage() && !VD->isLocalVarDecl() && VD->getInit() &&
+        !SourceMgr.isInSystemHeader(VD->getLocation()))
+      checkSafeCPointerKindsIn(*this, VD);
+    // A static local any thread can change (see sharedGlobal; the ownership
+    // checker reports file-scope globals, beside its other global rules).
+    // Inside '__unsafe' it may be anything (SafeCDiag is silent there).
+    if (VD->isStaticLocal() && safec::sharedGlobal(VD))
+      SafeCDiag(VD->getLocation(), "global-shared") << VD;
+    // A lock all threads share starts initialized: an all-zero pthread mutex
+    // locks nothing on some systems (blind attack 2026-11-29, g12).
+    // (Only a lock built on a pthread mutex: zero is not one on macOS, so
+    // '= {0}' does not count either. A lock type of the program's own may
+    // start at zero.)
+    if (const RecordDecl *LR = Context.getBaseElementType(VD->getType())->getAsRecordDecl();
+        LR && LR->hasAttr<CapabilityAttr>() && VD->hasGlobalStorage() &&
+        !VD->getTLSKind() &&
+        VD->isThisDeclarationADefinition() != VarDecl::DeclarationOnly &&
+        !SourceMgr.isInSystemHeader(VD->getLocation()) && holdsPthreadMutex(LR) &&
+        (!VD->getInit() || !lockInitialized(*this, VD->getInit())))
+      SafeCDiag(VD->getLocation(), "lock-init") << VD;
+    // The lock a global is guarded by is one global lock all threads share:
+    // not '_Thread_local', not a local (review 2026-11-29).
+    if (VD->hasGlobalStorage() && !SourceMgr.isInSystemHeader(VD->getLocation()))
+      for (const auto *G : VD->specific_attrs<GuardedByAttr>())
+        for (const Expr *L : G->args()) {
+          const Expr *E = L->IgnoreParenImpCasts();
+          if (const auto *U = dyn_cast<UnaryOperator>(E); U && U->getOpcode() == UO_AddrOf)
+            E = U->getSubExpr()->IgnoreParenImpCasts();
+          const auto *D = dyn_cast<DeclRefExpr>(E);
+          const auto *LV = D ? dyn_cast<VarDecl>(D->getDecl()) : nullptr;
+          if (!LV || !LV->hasGlobalStorage() || LV->getTLSKind())
+            SafeCDiag(VD->getLocation(), "guard-not-shared") << VD;
+        }
+  }
+
   // Note that we are no longer parsing the initializer for this declaration.
   ParsingInitForAutoVars.erase(ThisDecl);
 
@@ -17499,6 +17946,375 @@ LambdaScopeInfo *Sema::RebuildLambdaScopeInfo(CXXMethodDecl *CallOperator) {
   return LSI;
 }
 
+/// Safe C: whether \p D is marked __unsafe, i.e. [[clang::suppress("safe-c")]].
+static bool isSafeCUnsafeDecl(const Decl *D) {
+  if (!D)
+    return false;
+  for (const auto *A : D->specific_attrs<SuppressAttr>())
+    for (StringRef Id : A->diagnosticIdentifiers())
+      if (Id == "safe-c")
+        return true;
+  return false;
+}
+
+/// Safe C: whether \p E is fresh memory: null, or a call to malloc, calloc,
+/// realloc(NULL, n), aligned_alloc or an alloc_size function. \p FreshLocals
+/// are locals initialized that way and never assigned.
+static bool isSafeCFreshAllocation(
+    ASTContext &Ctx, const Expr *E,
+    const llvm::SmallPtrSetImpl<const VarDecl *> &FreshLocals) {
+  E = E->IgnoreParenCasts();
+  while (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+    if (!OVE->getSourceExpr())
+      break;
+    E = OVE->getSourceExpr()->IgnoreParenCasts();
+  }
+  if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E))
+    return isSafeCFreshAllocation(Ctx, MSE->getWrappedExpr(), FreshLocals);
+  if (const auto *PPE = dyn_cast<BoundsSafetyPointerPromotionExpr>(E))
+    return isSafeCFreshAllocation(Ctx, PPE->getPointer(), FreshLocals);
+  if (E->isNullPointerConstant(Ctx, Expr::NPC_ValueDependentIsNotNull))
+    return true;
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+    if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+      return FreshLocals.contains(VD);
+  const auto *CE = dyn_cast<CallExpr>(E);
+  const FunctionDecl *FD = CE ? CE->getDirectCallee() : nullptr;
+  if (!FD)
+    return false;
+  // alloca's block is the caller's stack, not memory to hand out.
+  if (FD->getBuiltinID() == Builtin::BIalloca ||
+      FD->getBuiltinID() == Builtin::BI__builtin_alloca)
+    return false;
+  StringRef Name = FD->getIdentifier() ? FD->getName() : StringRef();
+  // realloc keeps or adds old bytes, whatever attributes its header gives it.
+  if (Name == "realloc" && CE->getNumArgs() == 2)
+    return CE->getArg(0)->IgnoreParenCasts()->isNullPointerConstant(
+        Ctx, Expr::NPC_ValueDependentIsNotNull);
+  if (FD->hasAttr<AllocSizeAttr>() ||
+      llvm::any_of(FD->specific_attrs<OwnershipAttr>(),
+                   [](const OwnershipAttr *A) { return A->isReturns(); }))
+    return true;
+  if (Name == "malloc" || Name == "calloc" || Name == "aligned_alloc")
+    return true;
+  return false;
+}
+
+/// Safe C: an alloc_size function counts as a fresh allocation at its call
+/// sites, so its body must return only fresh memory.
+static void checkSafeCAllocatorBody(Sema &S, const FunctionDecl *FD,
+                                    const Stmt *Body) {
+  llvm::SmallPtrSet<const VarDecl *, 4> FreshLocals, Assigned;
+  llvm::SmallVector<const ReturnStmt *, 4> Returns;
+  std::function<void(const Stmt *)> Walk = [&](const Stmt *St) {
+    if (!St)
+      return;
+    if (const auto *DS = dyn_cast<DeclStmt>(St))
+      for (const Decl *D : DS->decls())
+        if (const auto *VD = dyn_cast<VarDecl>(D))
+          if (VD->hasLocalStorage() && VD->getInit() &&
+              isSafeCFreshAllocation(S.Context, VD->getInit(), FreshLocals))
+            FreshLocals.insert(VD);
+    if (const auto *BO = dyn_cast<BinaryOperator>(St))
+      if (BO->isAssignmentOp())
+        if (const auto *DRE =
+                dyn_cast<DeclRefExpr>(BO->getLHS()->IgnoreParenImpCasts()))
+          if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+            Assigned.insert(VD);
+    if (const auto *RS = dyn_cast<ReturnStmt>(St))
+      Returns.push_back(RS);
+    for (const Stmt *Child : St->children())
+      Walk(Child);
+  };
+  Walk(Body);
+  for (const VarDecl *VD : Assigned)
+    FreshLocals.erase(VD);
+  // The block must be as big as promised: its size is made of the size
+  // parameters, only added to or multiplied.
+  std::function<bool(const Expr *)> Smaller = [&](const Expr *E) -> bool {
+    E = E->IgnoreParenCasts();
+    if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E))
+      return Smaller(MSE->getWrappedExpr());
+    if (const auto *PPE = dyn_cast<BoundsSafetyPointerPromotionExpr>(E))
+      return Smaller(PPE->getPointer());
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E))
+      return OVE->getSourceExpr() && Smaller(OVE->getSourceExpr());
+    if (const auto *BCE = dyn_cast<BoundsCheckExpr>(E))
+      return Smaller(BCE->getGuardedExpr());
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+      return VD && VD->hasLocalStorage() && VD->getInit() &&
+             !isa<ParmVarDecl>(VD) && Smaller(VD->getInit());
+    }
+    const auto *CE = dyn_cast<CallExpr>(E);
+    if (!CE)
+      return false;
+    // The size given is exactly the size promised: the parameter itself, or
+    // for two, calloc's own (overflow-checked) product. Any arithmetic, even
+    // one that names the parameter, can make it smaller ('n * 0 + 1', a sum
+    // that wraps: blind round 6).
+    const auto *AS = FD->getAttr<AllocSizeAttr>();
+    const FunctionDecl *Callee = CE->getDirectCallee();
+    if (!AS || !Callee)
+      return true;
+    auto Param = [&](ParamIdx I) -> const ParmVarDecl * {
+      return I.isValid() ? FD->getParamDecl(I.getASTIndex()) : nullptr;
+    };
+    const ParmVarDecl *Size = Param(AS->getElemSizeParam());
+    const ParmVarDecl *Count = Param(AS->getNumElemsParam());
+    // Bounds checking wraps an allocator's arguments in opaque values.
+    // An implicit conversion that narrows ('size_t' to 'unsigned char') would
+    // allocate less than the caller asked for (blind round 7), so only reads,
+    // no-op conversions and widening integer conversions are looked through.
+    auto Strip = [&](const Expr *A) {
+      for (;;) {
+        A = A->IgnoreParens();
+        if (const auto *O = dyn_cast<OpaqueValueExpr>(A); O && O->getSourceExpr()) {
+          A = O->getSourceExpr();
+          continue;
+        }
+        const auto *IC = dyn_cast<ImplicitCastExpr>(A);
+        if (!IC)
+          return A;
+        const Expr *Sub = IC->getSubExpr();
+        bool Widens =
+            IC->getCastKind() == CK_IntegralCast &&
+            S.Context.getTypeSize(IC->getType()) >=
+                S.Context.getTypeSize(Sub->getType()) &&
+            !Sub->getType()->isBooleanType();
+        if (IC->getCastKind() != CK_LValueToRValue &&
+            IC->getCastKind() != CK_NoOp && !Widens)
+          return A;
+        A = Sub;
+      }
+    };
+    auto Is = [&](const Expr *A, const ParmVarDecl *P) {
+      const auto *D = dyn_cast<DeclRefExpr>(Strip(A));
+      return P && D && D->getDecl() == P;
+    };
+    auto One = [&](const Expr *A) {
+      A = Strip(A);
+      return A->isIntegerConstantExpr(S.Context) &&
+             A->getIntegerConstantExpr(S.Context)->getZExtValue() == 1;
+    };
+    // The arguments a call gives as its block's size (and count).
+    const Expr *GotSize = nullptr, *GotCount = nullptr;
+    StringRef N = Callee->getIdentifier() ? Callee->getName() : StringRef();
+    if (const auto *CAS = Callee->getAttr<AllocSizeAttr>()) {
+      GotSize = CE->getArg(CAS->getElemSizeParam().getASTIndex());
+      if (CAS->getNumElemsParam().isValid())
+        GotCount = CE->getArg(CAS->getNumElemsParam().getASTIndex());
+    } else if (N == "malloc" && CE->getNumArgs() == 1) {
+      GotSize = CE->getArg(0);
+    } else if ((N == "aligned_alloc" || N == "realloc") && CE->getNumArgs() == 2) {
+      GotSize = CE->getArg(1);
+    } else if (N == "calloc" && CE->getNumArgs() == 2) {
+      GotCount = CE->getArg(0);
+      GotSize = CE->getArg(1);
+    } else {
+      return true;
+    }
+    if (!Count) // one size parameter: n, or n times the constant 1
+      return !((Is(GotSize, Size) && (!GotCount || One(GotCount))) ||
+               (GotCount && Is(GotCount, Size) && One(GotSize)));
+    return !(GotCount && ((Is(GotSize, Size) && Is(GotCount, Count)) ||
+                          (Is(GotSize, Count) && Is(GotCount, Size))));
+  };
+  // The size parameters keep the value the caller passed: one that is set,
+  // stepped or has its address taken could promise more than is allocated
+  // ('if (n > 16) n = 16;': blind round 6).
+  if (const auto *AS = FD->getAttr<AllocSizeAttr>()) {
+    for (ParamIdx I : {AS->getElemSizeParam(), AS->getNumElemsParam()}) {
+      if (!I.isValid())
+        continue;
+      const ParmVarDecl *P = FD->getParamDecl(I.getASTIndex());
+      std::function<void(const Stmt *)> Writes = [&](const Stmt *St) {
+        if (!St)
+          return;
+        const Expr *Target = nullptr;
+        if (const auto *BO = dyn_cast<BinaryOperator>(St); BO && BO->isAssignmentOp())
+          Target = BO->getLHS();
+        else if (const auto *UO = dyn_cast<UnaryOperator>(St);
+                 UO && (UO->isIncrementDecrementOp() || UO->getOpcode() == UO_AddrOf))
+          Target = UO->getSubExpr();
+        if (Target)
+          if (const auto *D = dyn_cast<DeclRefExpr>(Target->IgnoreParenImpCasts());
+              D && D->getDecl() == P)
+            S.Diag(St->getBeginLoc(), diag::warn_safe_c_alloc_size_body)
+                << FD << St->getSourceRange();
+        for (const Stmt *C : St->children())
+          Writes(C);
+      };
+      Writes(Body);
+    }
+  }
+  for (const ReturnStmt *RS : Returns)
+    if (const Expr *V = RS->getRetValue())
+      if (!isSafeCFreshAllocation(S.Context, V, FreshLocals) || Smaller(V))
+        S.Diag(V->getExprLoc(), diag::warn_safe_c_alloc_size_body)
+            << FD << V->getSourceRange();
+}
+
+namespace {
+/// Safe C: checks a body against its pure or const attribute. CodeGen trusts
+/// these attributes (memory(read) or memory(none) on every call), so a body
+/// that writes memory, or for const reads it, lets the optimizer merge or drop
+/// calls and use stale values. The rules are conservative: a write must name a
+/// local variable (or a field or array element of one), and a call must reach
+/// a function that is itself pure or const, or that never returns.
+class SafeCPureBodyChecker
+    : public ConstEvaluatedExprVisitor<SafeCPureBodyChecker> {
+  using Inherited = ConstEvaluatedExprVisitor<SafeCPureBodyChecker>;
+  Sema &S;
+  const FunctionDecl *FD;
+  bool IsConst;
+  // Bounds safety wraps operands in opaque values; visit each source once.
+  llvm::SmallPtrSet<const OpaqueValueExpr *, 8> SeenOVEs;
+
+  enum Reason {
+    WritesNonLocal,
+    CallsImpure,
+    CallsNonConst,
+    CallsIndirect,
+    ReadsPointer,
+    ReadsGlobal,
+    Volatile
+  };
+
+  void report(SourceLocation Loc, Reason R, const NamedDecl *D = nullptr) {
+    auto DB = S.Diag(Loc, diag::warn_safe_c_pure_body) << IsConst << FD << R;
+    if (D)
+      DB << D;
+    else
+      DB << "";
+  }
+
+  static const Expr *unwrap(const Expr *E) {
+    while (true) {
+      E = E->IgnoreParenImpCasts();
+      if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+        if (!OVE->getSourceExpr())
+          return E;
+        E = OVE->getSourceExpr();
+      } else if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E)) {
+        E = MSE->getWrappedExpr();
+      } else if (const auto *PPE =
+                     dyn_cast<BoundsSafetyPointerPromotionExpr>(E)) {
+        E = PPE->getPointer();
+      } else {
+        return E;
+      }
+    }
+  }
+
+  /// Whether \p E names storage that dies with this call: an automatic local
+  /// or parameter, or a field or array element of one (never through a
+  /// pointer).
+  static bool isLocalObject(const Expr *E) {
+    E = unwrap(E);
+    if (const auto *ME = dyn_cast<MemberExpr>(E))
+      return !ME->isArrow() && isLocalObject(ME->getBase());
+    if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+      const Expr *Base = unwrap(ASE->getBase());
+      return Base->getType()->isArrayType() && isLocalObject(Base);
+    }
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
+      if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl()))
+        return VD->hasLocalStorage();
+    return false;
+  }
+
+  void checkWrite(const Expr *Target, SourceLocation Loc) {
+    if (Target->getType().isVolatileQualified())
+      report(Loc, Volatile);
+    else if (!isLocalObject(Target))
+      report(Loc, WritesNonLocal);
+  }
+
+public:
+  SafeCPureBodyChecker(Sema &S, const FunctionDecl *FD, bool IsConst)
+      : Inherited(S.Context), S(S), FD(FD), IsConst(IsConst) {}
+
+  void VisitOpaqueValueExpr(const OpaqueValueExpr *E) {
+    if (const Expr *Src = E->getSourceExpr())
+      if (SeenOVEs.insert(E).second)
+        Visit(Src);
+  }
+
+  void VisitBinaryOperator(const BinaryOperator *E) {
+    if (E->isAssignmentOp())
+      checkWrite(E->getLHS(), E->getOperatorLoc());
+    Inherited::VisitStmt(E);
+  }
+
+  void VisitCompoundAssignOperator(const CompoundAssignOperator *E) {
+    VisitBinaryOperator(E);
+  }
+
+  void VisitUnaryOperator(const UnaryOperator *E) {
+    if (E->isIncrementDecrementOp())
+      checkWrite(E->getSubExpr(), E->getOperatorLoc());
+    else if (IsConst && E->getOpcode() == UO_Deref)
+      report(E->getOperatorLoc(), ReadsPointer);
+    Inherited::VisitStmt(E);
+  }
+
+  void VisitMemberExpr(const MemberExpr *E) {
+    if (IsConst && E->isArrow())
+      report(E->getOperatorLoc(), ReadsPointer);
+    Inherited::VisitStmt(E);
+  }
+
+  void VisitArraySubscriptExpr(const ArraySubscriptExpr *E) {
+    if (IsConst) {
+      const Expr *Base = unwrap(E->getBase());
+      if (!Base->getType()->isArrayType() || !isLocalObject(Base))
+        report(E->getRBracketLoc(), ReadsPointer);
+    }
+    Inherited::VisitStmt(E);
+  }
+
+  void VisitDeclRefExpr(const DeclRefExpr *E) {
+    const auto *VD = dyn_cast<VarDecl>(E->getDecl());
+    if (IsConst && VD && !VD->hasLocalStorage() &&
+        !VD->getType().isConstQualified())
+      report(E->getLocation(), ReadsGlobal, VD);
+  }
+
+  void VisitImplicitCastExpr(const ImplicitCastExpr *E) {
+    if (E->getCastKind() == CK_LValueToRValue &&
+        E->getSubExpr()->getType().isVolatileQualified())
+      report(E->getExprLoc(), Volatile);
+    Inherited::VisitStmt(E);
+  }
+
+  void VisitCallExpr(const CallExpr *E) {
+    const FunctionDecl *Callee = E->getDirectCallee();
+    if (!Callee) {
+      report(E->getExprLoc(), CallsIndirect);
+    } else {
+      // A noreturn callee (abort, an assert failure) cannot hand back a
+      // result computed from memory it wrote.
+      bool OK = Callee->hasAttr<ConstAttr>() || Callee->isNoReturn() ||
+                Callee->getCanonicalDecl() == FD->getCanonicalDecl() ||
+                (!IsConst && Callee->hasAttr<PureAttr>());
+      if (unsigned ID = Callee->getBuiltinID())
+        OK |= S.Context.BuiltinInfo.isConst(ID) ||
+              (!IsConst && S.Context.BuiltinInfo.isPure(ID));
+      // The C library's read-only scans, whatever the headers declare.
+      if (!IsConst && Callee->isExternC() && Callee->getIdentifier())
+        OK |= llvm::is_contained(
+            {"strlen", "strnlen", "strcmp", "strncmp", "strchr", "strrchr",
+             "strstr", "memcmp", "memchr"},
+            Callee->getName());
+      if (!OK)
+        report(E->getExprLoc(), IsConst ? CallsNonConst : CallsImpure, Callee);
+    }
+    Inherited::VisitStmt(E);
+  }
+};
+} // namespace
+
 Decl *Sema::ActOnStartOfFunctionDef(Scope *FnBodyScope, Decl *D,
                                     SkipBodyInfo *SkipBody,
                                     FnBodyKind BodyKind) {
@@ -17510,12 +18326,29 @@ Decl *Sema::ActOnStartOfFunctionDef(Scope *FnBodyScope, Decl *D,
     return D;
   }
 
+  if (getLangOpts().SafeC || getLangOpts().SafeCXX)
+    safeC().BodyErrorMarks[D] = {getDiagnostics().getNumErrors(),
+                                 NumSafeCSafetyErrors};
+
   FunctionDecl *FD = nullptr;
 
   if (FunctionTemplateDecl *FunTmpl = dyn_cast<FunctionTemplateDecl>(D))
     FD = FunTmpl->getTemplatedDecl();
   else
     FD = cast<FunctionDecl>(D);
+
+  // The pragma state is gone by the time the TU is analyzed, so record the
+  // definitions it covers: the region opts them into nullability safety even
+  // when nothing in their signature is a pointer.
+  if (getLangOpts().NullabilitySafety &&
+      PP.getPragmaAssumeNonNullLoc().isValid())
+    NullabilitySafetyAssumeNonnullDefs.insert(FD);
+
+  // Paired with the decrement in ActOnFinishFunctionBody.
+  if (getLangOpts().SafeC && isSafeCUnsafeDecl(FD)) {
+    beginSafeCUnsafeRegion(FD->getBeginLoc(), /*IsFunction=*/true);
+    Diag(FD->getBeginLoc(), diag::remark_safe_c_unsafe_region) << 1;
+  }
 
   // Do not push if it is a lambda because one is already pushed when building
   // the lambda in ActOnStartOfLambdaDefinition().
@@ -17913,6 +18746,40 @@ Decl *Sema::ActOnFinishFunctionBody(Decl *dcl, Stmt *Body, bool IsInstantiation,
                                     bool RetainFunctionScopeInfo) {
   FunctionScopeInfo *FSI = getCurFunction();
   FunctionDecl *FD = dcl ? dcl->getAsFunction() : nullptr;
+
+  if (getLangOpts().SafeC && isSafeCUnsafeDecl(FD) && inSafeCUnsafeParse())
+    // The body is not attached to FD yet, so take its end from Body.
+    endSafeCUnsafeRegion(Body ? Body->getEndLoc() : FD->getEndLoc());
+
+  // System headers are trusted; everything else must earn the attribute.
+  if (getLangOpts().SafeC && FD && Body &&
+      (FD->hasAttr<PureAttr>() || FD->hasAttr<ConstAttr>()) &&
+      !SourceMgr.isInSystemHeader(FD->getLocation()))
+    SafeCPureBodyChecker(*this, FD, FD->hasAttr<ConstAttr>()).Visit(Body);
+  if (getLangOpts().SafeC && FD && Body && FD->hasAttr<AllocSizeAttr>() &&
+      !SourceMgr.isInSystemHeader(FD->getLocation()))
+    checkSafeCAllocatorBody(*this, FD, Body);
+  // _No_bounds_checks lifts run-time checks, so it is an unsafe promise:
+  // only on a function that is itself `__unsafe` (and listed as such).
+  if (getLangOpts().SafeC && FD &&
+      llvm::any_of(FD->specific_attrs<AnnotateAttr>(), [](const AnnotateAttr *A) {
+        return A->getAnnotation() == "safec_no_bounds_checks";
+      })) {
+    if (!llvm::any_of(FD->specific_attrs<SuppressAttr>(), [](const SuppressAttr *A) {
+          return llvm::is_contained(A->diagnosticIdentifiers(), "safe-c");
+        }))
+      SafeCDiag(FD->getLocation(), "no-bounds-checks-needs-unsafe") << FD;
+    else if (Body)
+      // The '__unsafe' is what lets this function drop its checks, so it is
+      // used even when the body has nothing else Safe C would reject.
+      noteSafeCUnsafeRegionUsed(Body->getBeginLoc());
+  }
+  if (getLangOpts().SafeC && FD && Body &&
+      !SourceMgr.isInSystemHeader(FD->getLocation()))
+    checkSafeCPointerKindsIn(*this, Body);
+  if (getLangOpts().SafeC && FD && Body &&
+      !SourceMgr.isInSystemHeader(FD->getLocation()))
+    checkSafeCTaggedAccess(*this, FD, Body);
 
   if (FSI->UsesFPIntrin && FD && !FD->hasAttr<StrictFPAttr>())
     FD->addAttr(StrictFPAttr::CreateImplicit(Context));
@@ -18351,7 +19218,24 @@ Decl *Sema::ActOnFinishFunctionBody(Decl *dcl, Stmt *Body, bool IsInstantiation,
           getDiagnostics().getSuppressAllDiagnostics()) {
         DiscardCleanupsInEvaluationContext();
       }
-      if (!hasUncompilableErrorOccurred() && !isa<FunctionTemplateDecl>(dcl)) {
+      // Safe C: one error in a file must not hide the flow checks' errors in
+      // every other function (it hid 2,400 in one port), so a body with no
+      // error of its own is still checked.
+      bool FlowChecked = false;
+      if (getLangOpts().SafeC || getLangOpts().SafeCXX) {
+        SafeCState &St = safeC();
+        auto Mark = St.BodyErrorMarks.find(dcl);
+        if (Mark == St.BodyErrorMarks.end() ||
+            getDiagnostics().getNumErrors() - Mark->second.first !=
+                NumSafeCSafetyErrors - Mark->second.second)
+          St.BodiesNotFlowChecked.insert(FD ? FD : dcl);
+        if (Mark != St.BodyErrorMarks.end())
+          St.BodyErrorMarks.erase(Mark);
+        FlowChecked = hasUncompilableErrorOccurred() &&
+                      St.flowChecked(*this, FD ? FD : dcl);
+      }
+      if ((!hasUncompilableErrorOccurred() || FlowChecked) &&
+          !isa<FunctionTemplateDecl>(dcl)) {
         // Since the body is valid, issue any analysis-based warnings that are
         // enabled.
         ActivePolicy = &WP;
@@ -18655,6 +19539,21 @@ void Sema::AddKnownFunctionAttributes(FunctionDecl *FD) {
   if (FD->isInvalidDecl())
     return;
 
+  // Safe C: C leaves passing NULL to a library function undefined unless the
+  // function says otherwise, and most C libraries mark those parameters
+  // nonnull. Apple's <time.h> does not for these, so ctime(0) compiled and
+  // crashed inside libc. (Not optimizing: the checker enforces it, nothing
+  // assumes it.)
+  if (getLangOpts().SafeC && FD->isExternC() && FD->getIdentifier() &&
+      llvm::is_contained({"ctime", "localtime", "gmtime", "mktime", "ctime_r",
+                          "localtime_r", "gmtime_r", "asctime_r", "difftime",
+                          "strftime"},
+                         FD->getName()))
+    for (ParmVarDecl *PVD : FD->parameters())
+      if (QualType T = PVD->getType();
+          T->isPointerType() && !T->getNullability())
+        PVD->setType(Context.getAttributedType(attr::TypeNonNull, T, T));
+
   // If this is a built-in function, map its builtin attributes to
   // actual attributes.
   if (unsigned BuiltinID = FD->getBuiltinID()) {
@@ -18796,6 +19695,17 @@ void Sema::AddKnownFunctionAttributes(FunctionDecl *FD) {
     case Builtin::BImalloc:
       FD->addAttr(AllocSizeAttr::CreateImplicit(Context, ParamIdx(1, FD),
                                                 ParamIdx(), FD->getLocation()));
+      break;
+    case Builtin::BIalloca:
+    case Builtin::BI__builtin_alloca:
+      // Bounds safety: alloca(n) returns n bytes, so its result carries
+      // those bounds instead of being an unchecked pointer.
+      if (getLangOpts().BoundsSafety && !FD->hasAttr<AllocSizeAttr>())
+        FD->addAttr(AllocSizeAttr::CreateImplicit(
+            Context, ParamIdx(1, FD), ParamIdx(), FD->getLocation()));
+      // alloca never returns null (a block too big overflows the stack).
+      if (getLangOpts().SafeC && !FD->hasAttr<ReturnsNonNullAttr>())
+        FD->addAttr(ReturnsNonNullAttr::CreateImplicit(Context, FD->getLocation()));
       break;
     default:
       break;
@@ -19899,9 +20809,15 @@ Sema::ActOnTag(Scope *S, unsigned TagSpec, TagUseKind TUK, SourceLocation KWLoc,
                 // check in C11 6.2.7/1 (or 6.1.2.6/1 in C89).
                 NamedDecl *Hidden = nullptr;
                 bool HiddenDefVisible = false;
+                // (Safe C: a types file restates a system header's struct
+                // to annotate its fields, in any C version; see
+                // ActOnDuplicateDefinition.)
                 if (SkipBody && (isRedefinitionAllowedFor(Def, NameLoc, &Hidden,
                                                           HiddenDefVisible) ||
-                                 getLangOpts().C23)) {
+                                 getLangOpts().C23 ||
+                                 (getLangOpts().SafeC &&
+                                  SourceMgr.isInSystemHeader(Def->getLocation()) &&
+                                  !SourceMgr.isInSystemHeader(NameLoc)))) {
                   // There is a definition of this tag, but it is not visible.
                   // We explicitly make use of C++'s one definition rule here,
                   // and assume that this definition is identical to the hidden
@@ -20321,6 +21237,14 @@ void Sema::ActOnTagStartDefinition(Scope *S, Decl *TagD) {
 
 bool Sema::ActOnDuplicateDefinition(Scope *S, Decl *Prev,
                                     SkipBodyInfo &SkipBody) {
+  // Safe C: a types file restates a library struct with its pointers
+  // annotated; the library's fields take the annotations.
+  if (getLangOpts().SafeC &&
+      mergeSafeCTypesRecord(*this, dyn_cast<RecordDecl>(Prev),
+                            dyn_cast_or_null<RecordDecl>(SkipBody.New))) {
+    makeMergedDefinitionVisible(SkipBody.Previous);
+    return true;
+  }
   if (!hasStructuralCompatLayout(Prev, SkipBody.New))
     return false;
 
@@ -21698,6 +22622,9 @@ void Sema::ActOnFields(Scope *S, SourceLocation RecLoc, Decl *EnclosingDecl,
   }
   if (Record && !isa<ClassTemplateSpecializationDecl>(Record))
     ProcessAPINotes(Record);
+
+  if (Record && getLangOpts().SafeC)
+    checkSafeCPointerStorage(*this, Record);
 }
 
 // Given an integral type, return the next larger integral type
@@ -22472,6 +23399,10 @@ void Sema::ActOnPragmaRedefineExtname(IdentifierInfo* Name,
 void Sema::ActOnPragmaWeakID(IdentifierInfo* Name,
                              SourceLocation PragmaLoc,
                              SourceLocation NameLoc) {
+  if (getLangOpts().SafeC && !SourceMgr.isInSystemHeader(PragmaLoc))
+    SafeCDiag(PragmaLoc, "escape-always")
+        << "'#pragma weak'"
+        << "remove it, and call the function by its own name";
   Decl *PrevDecl = LookupSingleName(TUScope, Name, NameLoc, LookupOrdinaryName);
 
   if (PrevDecl) {
@@ -22486,6 +23417,10 @@ void Sema::ActOnPragmaWeakAlias(IdentifierInfo* Name,
                                 SourceLocation PragmaLoc,
                                 SourceLocation NameLoc,
                                 SourceLocation AliasNameLoc) {
+  if (getLangOpts().SafeC && !SourceMgr.isInSystemHeader(PragmaLoc))
+    SafeCDiag(PragmaLoc, "escape-always")
+        << "'#pragma weak'"
+        << "remove it, and call the function by its own name";
   Decl *PrevDecl = LookupSingleName(TUScope, AliasName, AliasNameLoc,
                                     LookupOrdinaryName);
   WeakInfo W = WeakInfo(Name, NameLoc);

@@ -31,6 +31,7 @@
 #include "clang/AST/ParentMapContext.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/StmtVisitor.h"
+#include "clang/Basic/SourceManager.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/DiagnosticTrap.h"
 #include "clang/Basic/TargetInfo.h"
@@ -221,6 +222,11 @@ getOverflowBehaviorConsideringType(const CodeGenFunction &CGF,
 
   switch (CGF.getLangOpts().getSignedOverflowBehavior()) {
   case LangOptions::SignedOverflowBehaviorTy::SOB_Defined:
+    // Safe C turns on -fwrapv and the signed-integer-overflow sanitizer: the
+    // sanitizer is there only for INT_MIN / -1, which LLVM leaves undefined
+    // even under -fwrapv. +, - and * must wrap as -fwrapv says, unchecked.
+    if (CGF.getLangOpts().SafeC)
+      return LangOptions::OverflowBehaviorKind::OB_Wrap;
     return LangOptions::OverflowBehaviorKind::OB_SignedAndDefined;
   case LangOptions::SignedOverflowBehaviorTy::SOB_Undefined:
     return LangOptions::OverflowBehaviorKind::OB_Unset;
@@ -733,7 +739,7 @@ public:
     if (isa<MemberPointerType>(E->getType())) // never sugared
       return CGF.CGM.getMemberPointerConstant(E);
 
-    return EmitLValue(E->getSubExpr()).getPointer(CGF);
+    return CGF.EmitLValueForAddrOf(E->getSubExpr()).getPointer(CGF);
   }
   Value *VisitUnaryDeref(const UnaryOperator *E) {
     if (E->getType()->isVoidType())
@@ -1068,6 +1074,30 @@ public:
   }
 
   /* TO_UPSTREAM(BoundsSafety) ON */
+  void emitSafeCCountOverflowChecks(const Expr *E) {
+    E = E->IgnoreParens();
+    if (const auto *BO = dyn_cast<BinaryOperator>(E);
+        BO && (BO->getOpcode() == BO_Mul || BO->getOpcode() == BO_Add) &&
+        BO->getType()->isIntegerType() &&
+        !BO->isIntegerConstantExpr(CGF.getContext())) {
+      bool Signed = BO->getType()->isSignedIntegerOrEnumerationType();
+      llvm::Intrinsic::ID ID =
+          BO->getOpcode() == BO_Mul
+              ? (Signed ? llvm::Intrinsic::smul_with_overflow
+                        : llvm::Intrinsic::umul_with_overflow)
+              : (Signed ? llvm::Intrinsic::sadd_with_overflow
+                        : llvm::Intrinsic::uadd_with_overflow);
+      Value *L = CGF.EmitScalarExpr(BO->getLHS());
+      Value *R = CGF.EmitScalarExpr(BO->getRHS());
+      Value *Pair = Builder.CreateBinaryIntrinsic(ID, L, R);
+      Value *Ok = Builder.CreateNot(Builder.CreateExtractValue(Pair, 1));
+      CGF.EmitBoundsSafetyTrapCheck(Ok, BNS_TRAP_GENERAL);
+    }
+    for (const Stmt *Child : E->children())
+      if (const auto *CE = dyn_cast_or_null<Expr>(Child))
+        emitSafeCCountOverflowChecks(CE);
+  }
+
   Value *VisitBoundsCheckExpr(BoundsCheckExpr *BCE) {
     typedef CodeGenFunction::OpaqueValueMappingData OVMD;
     SmallVector<OVMD, 4> bindings;
@@ -1080,6 +1110,13 @@ public:
       RAIIDisableUBSanChecks DisableChecks(CGF);
       // TODO(dliew): We should have a more specific opt-remark.
       CodeGenFunction::BoundsSafetyOptRemarkScope Scope(CGF, BNS_OR_GENERAL);
+      // Safe C: a count such as qsort's '__nel * __width' is checked against
+      // the bounds after it is computed, so if it wraps (n = 2^60 + 8 of
+      // 16-byte elements is 128 bytes) the check passes and the callee is told
+      // the real n. Every integer '*' and '+' in the check must not overflow.
+      // (The condition has no side effects, so computing parts twice is safe.)
+      if (CGF.getLangOpts().SafeC)
+        emitSafeCCountOverflowChecks(BCE->getCond());
       // TODO(dliew): We should have a more specific trap reason.
       CGF.EmitBoundsSafetyTrapCheck(BCE->getCond(), BNS_TRAP_GENERAL);
     }
@@ -1734,7 +1771,13 @@ Value *ScalarExprEmitter::EmitScalarCast(Value *Src, QualType SrcType,
     // If we can't recognize overflow as undefined behavior, assume that
     // overflow saturates. This protects against normal optimizations if we are
     // compiling with non-standard FP semantics.
-    if (!CGF.CGM.getCodeGenOpts().StrictFloatCastOverflow) {
+    // Safe C saturates, as Rust's 'as' does: an out-of-range value is
+    // undefined in C, so LLVM may assume (unsigned short)1e9f fits and drop
+    // the bounds checks that depend on it. Safe C++ too: libc++ converts in
+    // its own headers (chrono::floor of a duration<double>), out of reach of
+    // any rule of the checker.
+    if (!CGF.CGM.getCodeGenOpts().StrictFloatCastOverflow ||
+        CGF.getLangOpts().SafeC || CGF.getLangOpts().SafeCXX) {
       llvm::Intrinsic::ID IID =
           IsSigned ? llvm::Intrinsic::fptosi_sat : llvm::Intrinsic::fptoui_sat;
       return Builder.CreateCall(CGF.CGM.getIntrinsic(IID, {DstTy, SrcTy}), Src);
@@ -2254,7 +2297,14 @@ Value *ScalarExprEmitter::VisitConvertVectorExpr(ConvertVectorExpr *E) {
   } else if (isa<llvm::IntegerType>(DstEltTy)) {
     assert(SrcEltTy->isFloatingPointTy() && "Unknown real conversion");
     CodeGenFunction::CGFPOptionsRAII FPOptions(CGF, E);
-    if (DstEltType->isSignedIntegerOrEnumerationType())
+    bool Signed = DstEltType->isSignedIntegerOrEnumerationType();
+    if (CGF.getLangOpts().SafeC) // saturating, as for scalars
+      Res = Builder.CreateCall(
+          CGF.CGM.getIntrinsic(Signed ? llvm::Intrinsic::fptosi_sat
+                                      : llvm::Intrinsic::fptoui_sat,
+                               {DstTy, Src->getType()}),
+          Src);
+    else if (Signed)
       Res = Builder.CreateFPToSI(Src, DstTy, "conv");
     else
       Res = Builder.CreateFPToUI(Src, DstTy, "conv");
@@ -3115,6 +3165,37 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
   case CK_LValueToRValue:
     assert(CGF.getContext().hasSameUnqualifiedType(E->getType(), DestTy));
     assert(E->isGLValue() && "lvalue-to-rvalue applied to r-value!");
+    // Safe C: memory starts zeroed, so a non-null field, element or global may
+    // not have been set yet. A local is (the compiler checks), a parameter is
+    // the caller's promise.
+    if (CGF.getLangOpts().SafeC && !CGF.getLangOpts().CPlusPlus &&
+        E->getType()->isPointerType()) {
+      auto N = E->getType()->getNullability();
+      const ValueDecl *D = nullptr;
+      const Expr *Place = E->IgnoreParens();
+      while (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Place))
+        Place = ASE->getBase()->IgnoreParenImpCasts();
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(Place))
+        D = DRE->getDecl();
+      else if (const auto *ME = dyn_cast<MemberExpr>(Place))
+        D = ME->getMemberDecl();
+      const auto *VD = dyn_cast_or_null<VarDecl>(D);
+      const bool Scalar = VD && VD->hasLocalStorage() &&
+                          VD->getType()->isPointerType();
+      // Unannotated means non-null in Safe C code (not in a library's).
+      const bool NonNull =
+          N ? *N == NullabilityKind::NonNull
+            : !D ? isa<ArraySubscriptExpr>(E->IgnoreParens())
+                 : !CGF.getContext().getSourceManager().isInSystemHeader(
+                       D->getLocation());
+      if (NonNull && !Scalar && !E->getType()->isUnsafeIndexablePointerType()) {
+        Value *V = Visit(E);
+        if (V && V->getType()->isPointerTy())
+          CGF.EmitTrapCheck(Builder.CreateIsNotNull(V),
+                            SanitizerHandler::TypeMismatch);
+        return V;
+      }
+    }
     return Visit(E);
 
   case CK_IntegralToPointer: {
@@ -3238,7 +3319,16 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
     if (E->getType()->isVectorType() && DestTy->isVectorType()) {
       // TODO: Support constrained FP intrinsics.
       QualType DstElTy = DestTy->castAs<VectorType>()->getElementType();
-      if (DstElTy->isSignedIntegerOrEnumerationType())
+      bool Signed = DstElTy->isSignedIntegerOrEnumerationType();
+      if (CGF.getLangOpts().SafeC) { // saturating, as for scalars
+        Value *V = Visit(E);
+        return Builder.CreateCall(
+            CGF.CGM.getIntrinsic(Signed ? llvm::Intrinsic::fptosi_sat
+                                        : llvm::Intrinsic::fptoui_sat,
+                                 {ConvertType(DestTy), V->getType()}),
+            V);
+      }
+      if (Signed)
         return Builder.CreateFPToSI(Visit(E), ConvertType(DestTy), "conv");
       return Builder.CreateFPToUI(Visit(E), ConvertType(DestTy), "conv");
     }
@@ -5189,6 +5279,13 @@ Value *ScalarExprEmitter::EmitSub(const BinOpInfo &op) {
     divisor = CGF.CGM.getSize(elementSize);
   }
 
+  // Safe C checks subtract pointers whose distance need not be a multiple of
+  // the element size (an upper bound from a char buffer cast to a wider type,
+  // as in a __counted_by return check). An exact sdiv is poison there, which
+  // lets the optimizer pass a short buffer or trap on a long one.
+  // (elide/23.x: LLVM 23 has no -fstable-pointer-subtraction.)
+  if (CGF.getLangOpts().SafeC || CGF.getLangOpts().SafeCXX)
+    return Builder.CreateSDiv(diffInChars, divisor, "sub.ptr.div");
   // Otherwise, do a full sdiv. This uses the "exact" form of sdiv, since
   // pointer difference in C is only defined in the case where both operands
   // are pointing to elements of an array.

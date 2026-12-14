@@ -15,6 +15,7 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ASTStructuralEquivalence.h"
+#include "clang/AST/SafeCTypes.h"
 #include "clang/AST/CXXInheritance.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprObjC.h"
@@ -3782,7 +3783,37 @@ ExprResult Sema::BuildCStyleCastExpr(SourceLocation LPLoc,
                                      TypeSourceInfo *CastTypeInfo,
                                      SourceLocation RPLoc,
                                      Expr *CastExpr) {
-  CastOperation Op(*this, CastTypeInfo->getType(), CastExpr);
+  QualType DestTy = CastTypeInfo->getType();
+  // Safe C: a string cast to another character type ((const unsigned char *)s)
+  // stays a terminated string. Unannotated, the result would be a pointer to
+  // one character, and s[1] would trap.
+  if (getLangOpts().SafeC && getLangOpts().BoundsSafety &&
+      !CastExpr->isTypeDependent())
+    if (const auto *VTT =
+            CastExpr->IgnoreParens()->getType()->getAs<ValueTerminatedType>())
+      if (const auto *DPT = DestTy->getAs<PointerType>();
+          DPT && !DestTy->isValueTerminatedType() &&
+          !DestTy->isBoundsAttributedType() &&
+          DPT->getPointerAttributes().isUnspecified() &&
+          DPT->getPointeeType()->isCharType() &&
+          CastExpr->getType()->getPointeeType()->isCharType()) {
+        // The terminator takes the new character type, as in
+        // __terminated_by(T) on that type.
+        QualType PET = DPT->getPointeeType().getUnqualifiedType();
+        ExprResult Term(const_cast<Expr *>(
+            VTT->getTerminatorExpr()->IgnoreParenImpCasts()));
+        CastKind TermKind = PrepareScalarCast(Term, PET);
+        Term = ImpCastExprToType(Term.get(), PET, TermKind);
+        QualType NT = Context.getValueTerminatedType(
+            Context.getPointerType(DPT->getPointeeType(),
+                                   BoundsSafetyPointerAttributes::single()),
+            Term.get());
+        if (auto N = DestTy->getNullability())
+          NT = Context.getAttributedType(*N, NT, NT);
+        DestTy = Context.getQualifiedType(NT, DestTy.getQualifiers());
+      }
+
+  CastOperation Op(*this, DestTy, CastExpr);
   Op.DestRange = CastTypeInfo->getTypeLoc().getSourceRange();
   Op.OpRange = CastOperation::OpRangeType(LPLoc, LPLoc, CastExpr->getEndLoc());
 
@@ -3799,6 +3830,51 @@ ExprResult Sema::BuildCStyleCastExpr(SourceLocation LPLoc,
 
   if (Op.SrcExpr.isInvalid())
     return ExprError();
+
+  // Safe C: an integer cast to a pointer is a forged pointer. Null, 'void *'
+  // (which cannot be dereferenced, and leaves only by a checked conversion) and
+  // system-header macros such as SIG_IGN and MAP_FAILED are fine.
+  if (getLangOpts().SafeC && Op.Kind == CK_IntegralToPointer &&
+      LPLoc != RPLoc && !SourceMgr.isInSystemHeader(LPLoc) &&
+      !SourceMgr.isInSystemMacro(LPLoc) &&
+      !Op.DestType->getPointeeType()->isVoidType() &&
+      !Op.SrcExpr.get()->isNullPointerConstant(
+          Context, Expr::NPC_ValueDependentIsNotNull))
+    Diag(LPLoc, diag::warn_safe_c_int_to_pointer)
+        << Op.SrcExpr.get()->getType() << Op.DestType
+        << SourceRange(LPLoc, Op.SrcExpr.get()->getEndLoc());
+
+  // Safe C: a cast may add const at any pointer level but never remove it
+  // (like turning &T into &mut T in Rust).
+  if (getLangOpts().SafeC && LPLoc != RPLoc &&
+      !SourceMgr.isInSystemHeader(LPLoc) && !SourceMgr.isInSystemMacro(LPLoc) &&
+      Op.SrcExpr.isUsable()) {
+    QualType S = Op.SrcExpr.get()->getType(), D = Op.DestType;
+    while (true) {
+      const auto *SP = S->getAs<PointerType>();
+      const auto *DP = D->getAs<PointerType>();
+      if (!SP || !DP)
+        break;
+      QualType SPee = SP->getPointeeType(), DPee = DP->getPointeeType();
+      if (SPee.isConstQualified() && !DPee.isConstQualified()) {
+        Diag(LPLoc, diag::warn_safe_c_cast_away_const)
+            << Op.SrcExpr.get()->getType() << Op.DestType
+            << SourceRange(LPLoc, Op.SrcExpr.get()->getEndLoc());
+        break;
+      }
+      S = SPee;
+      D = DPee;
+    }
+  }
+
+  // CK_NoOp: a cast that changes only nested nullability, which the rule
+  // also counts.
+  if (Op.Kind == CK_BitCast || Op.Kind == CK_NoOp)
+    // Bounds safety builds its own casts (e.g. `(char *)p + n` for a
+    // __sized_by pointer) with both parens at one location; a written cast
+    // never has that.
+    checkSafeCVoidPointerConversion(Op.SrcExpr.get(), Op.DestType, LPLoc,
+                                    /*Synthesized=*/LPLoc == RPLoc);
 
   // -Wcast-qual
   DiagnoseCastQual(Op.Self, Op.SrcExpr, Op.DestType);
@@ -3833,4 +3909,265 @@ ExprResult Sema::BuildCXXFunctionalCastExpr(TypeSourceInfo *CastTypeInfo,
   return Op.complete(CXXFunctionalCastExpr::Create(
       Context, Op.ResultType, Op.ValueKind, CastTypeInfo, Op.Kind,
       Op.SrcExpr.get(), &Op.BasePath, CurFPFeatureOverrides(), LPLoc, RPLoc));
+}
+
+/// The expression bounds safety wrapped while building a pointer's bounds:
+/// OpaqueValueExpr, MaterializeSequenceExpr, BoundsSafetyPointerPromotionExpr.
+static const Expr *unwrapBoundsSafety(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+      if (!OVE->getSourceExpr())
+        return E;
+      E = OVE->getSourceExpr();
+    } else if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E)) {
+      E = MSE->getWrappedExpr();
+    } else if (const auto *PPE =
+                   dyn_cast<BoundsSafetyPointerPromotionExpr>(E)) {
+      E = PPE->getPointer();
+    } else {
+      return E;
+    }
+  }
+}
+
+/// Whether values of \p T contain no pointers at any depth: reinterpreting
+/// such memory as another pointer-free type cannot forge a pointer.
+bool Sema::isSafeCPlainData(const ASTContext &Ctx, QualType T,
+                            bool VoidIsPlain) {
+  // A terminated array is not any bytes: one of them is the terminator.
+  if (T->getAs<ValueTerminatedType>())
+    return false;
+  T = Ctx.getCanonicalType(T).getUnqualifiedType();
+  // Types whose values are fewer than their bytes, as 'bool'.
+  if (const auto *ED = T->getAsEnumDecl())
+    if (const EnumDecl *Def = ED->getDefinition();
+        Def && !Def->getIntegerType().isNull())
+      return isSafeCPlainData(Ctx, Def->getIntegerType(), VoidIsPlain);
+  if (const auto *BT = T->getAs<BitIntType>())
+    if (BT->getNumBits() % 8)
+      return false;
+  if (const auto *AT = T->getAs<AtomicType>())
+    return isSafeCPlainData(Ctx, AT->getValueType(), VoidIsPlain);
+  if (T->isVoidType())
+    return VoidIsPlain;
+  if (T->isPointerType() || T->isBlockPointerType() ||
+      T->isObjCObjectPointerType() || T->isFunctionType() ||
+      T->isBooleanType())
+    return false;
+  if (const auto *AT = Ctx.getAsArrayType(T))
+    return isSafeCPlainData(Ctx, AT->getElementType(), VoidIsPlain);
+  if (const auto *RD = T->getAsRecordDecl()) {
+    for (const FieldDecl *F : RD->fields())
+      if (!isSafeCPlainData(Ctx, F->getType(), VoidIsPlain))
+        return false;
+    return true;
+  }
+  // Integers, enums, floating point, complex and vector values.
+  return true;
+}
+
+static bool isPointerFree(ASTContext &Ctx, QualType T) {
+  return Sema::isSafeCPlainData(Ctx, T);
+}
+
+/// Identical types, with nullability counted at every pointer level (the
+/// canonical type drops it): `int *_Nonnull *` is not `int *_Nullable *`.
+/// C23 lets a struct be defined again with the same contents, and the two are
+/// one type ('#define Vec(T) struct Vec_##T {...}' used twice). Clang's
+/// compatibility check ignores Safe C's marks, so this one also wants every
+/// field written the same way: same name, same type with every mark
+/// ('_Owned', '__counted_by', nullability) and the same bit-field width.
+static bool sameC23Struct(ASTContext &Ctx, QualType A, QualType B) {
+  if (!Ctx.getLangOpts().C23)
+    return false;
+  while (A->isPointerType() && B->isPointerType()) {
+    if (A.getLocalQualifiers() != B.getLocalQualifiers())
+      return false;
+    A = A->getPointeeType();
+    B = B->getPointeeType();
+  }
+  const RecordDecl *RA = A->getAsRecordDecl(), *RB = B->getAsRecordDecl();
+  if (!RA || !RB || RA == RB || A.getQualifiers() != B.getQualifiers() ||
+      !Ctx.typesAreCompatible(A.getUnqualifiedType(), B.getUnqualifiedType()))
+    return false;
+  return safec::sameStructWritten(RA, RB);
+}
+
+static bool isSameTypeDeep(ASTContext &Ctx, QualType A, QualType B) {
+  if (!Ctx.hasSameUnqualifiedType(A, B) && !sameC23Struct(Ctx, A, B))
+    return false;
+  while (A->isPointerType() && B->isPointerType()) {
+    auto NA = A->getNullability(), NB = B->getNullability();
+    if (NA.has_value() != NB.has_value() || (NA && *NA != *NB))
+      return false;
+    A = A->getPointeeType();
+    B = B->getPointeeType();
+  }
+  return true;
+}
+
+/// Safe C: whether a function of type Src may be called through type Dst
+/// when they differ only in sugar the call does not depend on: a __single
+/// pointer matches an unannotated one (same representation); nullability is
+/// checked by direction. A parameter must accept null unless Dst promises it
+/// never passes null; a return may be non-null where Dst allows either.
+static bool sameFunctionLoose(ASTContext &Ctx, QualType Src, QualType Dst);
+
+static bool samePointerLoose(ASTContext &Ctx, QualType S, QualType D,
+                             bool IsParam) {
+  const auto *SP = S->getAs<PointerType>(), *DP = D->getAs<PointerType>();
+  if (!SP || !DP)
+    return Ctx.hasSameUnqualifiedType(S, D);
+  auto Rep = [](const PointerType *P) {
+    BoundsSafetyPointerAttributes A = P->getPointerAttributes();
+    return A.isUnspecified() || A.isSingle();
+  };
+  if (!Rep(SP) || !Rep(DP)) {
+    if (SP->getPointerAttributes() != DP->getPointerAttributes())
+      return false;
+  }
+  auto SN = S->getNullability(), DN = D->getNullability();
+  // The function being converted is Safe C code, where a pointer without
+  // nullability is non-null.
+  bool SNull = SN && *SN != NullabilityKind::NonNull;
+  bool DNull = !DN || *DN != NullabilityKind::NonNull;
+  // A parameter: the caller (through Dst) may pass null unless it promises
+  // not to, so the callee (Src) must accept it. A return: the callee may
+  // return null only if the caller expects it.
+  // Unannotated on both sides is the same type when both are Safe C code
+  // (where that means non-null, and the pointer is implicitly __single). A
+  // system header's unannotated parameter is unspecified: it may pass null.
+  bool Same = !SN && !DN && SP->getPointerAttributes().isSingle() &&
+              DP->getPointerAttributes().isSingle();
+  if (!Same && (IsParam ? (DNull && !SNull) : (SNull && DN && !DNull)))
+    return false;
+  QualType SPt = SP->getPointeeType(), DPt = DP->getPointeeType();
+  if (SPt->isFunctionType() && DPt->isFunctionType())
+    return sameFunctionLoose(Ctx, SPt, DPt);
+  return Ctx.hasSameUnqualifiedType(Ctx.getCanonicalType(SPt.getUnqualifiedType()),
+                                    Ctx.getCanonicalType(DPt.getUnqualifiedType())) ||
+         isSameTypeDeep(Ctx, SPt, DPt);
+}
+
+static bool sameFunctionLoose(ASTContext &Ctx, QualType Src, QualType Dst) {
+  const auto *S = Src->getAs<FunctionProtoType>();
+  const auto *D = Dst->getAs<FunctionProtoType>();
+  if (!S || !D || S->getNumParams() != D->getNumParams() ||
+      S->isVariadic() != D->isVariadic())
+    return false;
+  if (!samePointerLoose(Ctx, S->getReturnType(), D->getReturnType(),
+                        /*IsParam=*/false))
+    return false;
+  for (unsigned I = 0, N = S->getNumParams(); I != N; ++I)
+    if (!samePointerLoose(Ctx, S->getParamType(I), D->getParamType(I),
+                          /*IsParam=*/true))
+      return false;
+  return true;
+}
+
+void Sema::checkSafeCVoidPointerConversion(const Expr *Src, QualType DestTy,
+                                           SourceLocation Loc,
+                                           bool Synthesized) {
+  if (!getLangOpts().SafeC || getLangOpts().CPlusPlus || Synthesized)
+    return;
+  const auto *SrcPT = Src->getType()->getAs<PointerType>();
+  const auto *DstPT = DestTy->getAs<PointerType>();
+  if (!SrcPT || !DstPT)
+    return;
+  QualType S = SrcPT->getPointeeType(), D = DstPT->getPointeeType();
+  // To void: nothing is read through the result.
+  if (D->isVoidType())
+    return;
+  // Null has no type to confuse.
+  if (Src->isNullPointerConstant(Context, Expr::NPC_ValueDependentIsNotNull))
+    return;
+  if (SourceMgr.isInSystemHeader(Loc))
+    return;
+  if (S->isFunctionType() || D->isFunctionType()) {
+    // A call through a pointer of the wrong type passes arguments the callee
+    // reads as something else.
+    if (isSameTypeDeep(Context, S, D) ||
+        (S->isFunctionType() && D->isFunctionType() &&
+         sameFunctionLoose(Context, S, D)))
+      return;
+  } else if (S->isVoidType()) {
+    // A forged pointer is already reported as an escape.
+    if (isa<ForgePtrExpr>(unwrapBoundsSafety(Src)))
+      return;
+    // Fresh memory from the allocator has no type yet; giving it one is how
+    // allocation works.
+    if (const auto *CE = dyn_cast<CallExpr>(unwrapBoundsSafety(Src)))
+      if (const FunctionDecl *FD = CE->getDirectCallee()) {
+        // By name as well as builtin ID, so -fno-builtin does not make every
+        // allocation an error.
+        StringRef Name = FD->getIdentifier() && FD->isExternC()
+                             ? FD->getName()
+                             : StringRef();
+        unsigned ID = FD->getBuiltinID();
+        if (Name == "malloc" || Name == "calloc")
+          ID = Builtin::BImalloc;
+        else if (Name == "realloc")
+          ID = Builtin::BIrealloc;
+        switch (ID) {
+        case Builtin::BImalloc:
+        case Builtin::BIcalloc:
+        case Builtin::BI__builtin_malloc:
+        case Builtin::BI__builtin_calloc:
+          return;
+        case Builtin::BIrealloc:
+        case Builtin::BI__builtin_realloc: {
+          // realloc keeps the old contents: fresh only if the old block
+          // already had the new type, or there was no old block.
+          const Expr *Old = unwrapBoundsSafety(CE->getArg(0));
+          if (Old->isNullPointerConstant(Context,
+                                         Expr::NPC_ValueDependentIsNotNull)) {
+            if (!isSafeCPlainData(Context, D, /*VoidIsPlain=*/true))
+              SafeCDiag(CE->getExprLoc(), "realloc-pointers") << D;
+            return;
+          }
+          if (const auto *OldPT = Old->getType()->getAs<PointerType>())
+            if (isSameTypeDeep(Context, OldPT->getPointeeType(), D)) {
+              // The bytes realloc adds are whatever was there before: as
+              // pointers they would be forged ones.
+              if (!isSafeCPlainData(Context, D, /*VoidIsPlain=*/true))
+                SafeCDiag(CE->getExprLoc(), "realloc-pointers") << D;
+              return;
+            }
+          break;
+        }
+        default:
+          // Safe C checks that an alloc_size function returns only fresh,
+          // zeroed memory (checkSafeCAllocatorBody). A library's allocators
+          // other than malloc and calloc return it unzeroed.
+          if (Name == "aligned_alloc" || FD->hasAttr<AllocSizeAttr>()) {
+            if ((Name == "aligned_alloc" ||
+                 SourceMgr.isInSystemHeader(FD->getLocation())) &&
+                !isSafeCPlainData(Context, D, /*VoidIsPlain=*/true))
+              SafeCDiag(CE->getExprLoc(), "alloc-pointers") << FD << D;
+            return;
+          }
+        }
+      }
+  } else if (isSameTypeDeep(Context, S, D) ||
+             (isPointerFree(Context, S) && isPointerFree(Context, D))) {
+    // The same type, or bytes reread as other bytes: no pointer can be forged.
+    // But a __single pointer promises one element of the old type only: a
+    // larger new type would reach past it, and nothing checks that access.
+    if (SrcPT->isSingle() && !S->isIncompleteType() && !D->isIncompleteType() &&
+        Context.getTypeSizeInChars(D) > Context.getTypeSizeInChars(S)) {
+      Diag(Loc, diag::warn_safe_c_void_pointer_cast)
+          << Src->getType() << DestTy << Src->getSourceRange();
+      Diag(Loc, diag::note_safe_c_pointer_cast_fix);
+    }
+    return;
+  }
+  Diag(Loc, diag::warn_safe_c_void_pointer_cast)
+      << Src->getType() << DestTy << Src->getSourceRange();
+  // The .td note for 'void *' suggested __attribute__((callback)), which
+  // Safe C refuses (issue 8); the table's note does not.
+  if (S->isVoidType())
+    SafeCDiag(Loc, "void-cast-fix");
+  else
+    Diag(Loc, diag::note_safe_c_pointer_cast_fix);
 }

@@ -10,15 +10,16 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "DynamicCountPointerAssignmentAnalysis.h"
 #include "CheckExprLifetime.h"
+#include "DynamicCountPointerAssignmentAnalysis.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/ExprObjC.h"
-#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/IgnoreExpr.h"
+#include "clang/AST/ParentMap.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/TypeBase.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/SourceManager.h"
@@ -60,6 +61,23 @@ public:
   }
 };
 
+// Whether a value of type T holds a __terminated_by type by value (itself, a
+// field, or an array element), so checkValueTerminatedInit has anything to
+// check. Pointers end the walk, so recursive structs terminate.
+static bool holdsValueTerminatedType(ASTContext &Ctx, QualType T) {
+  if (T->getAs<ValueTerminatedType>())
+    return true;
+  if (const auto *RT = T->getAs<RecordType>()) {
+    for (const FieldDecl *FD : RT->getDecl()->fields())
+      if (holdsValueTerminatedType(Ctx, FD->getType()))
+        return true;
+    return false;
+  }
+  if (const auto *AT = Ctx.getAsArrayType(T))
+    return holdsValueTerminatedType(Ctx, AT->getElementType());
+  return false;
+}
+
 // Check if value-terminated types are correctly initialized. InitListChecker
 // cannot be used, as it doesn't traverse all nested members.
 static void checkValueTerminatedInit(Sema &S, SourceLocation Loc,
@@ -91,7 +109,7 @@ static void checkValueTerminatedInit(Sema &S, SourceLocation Loc,
       Init = CLE->getInitializer();
   }
 
-  auto getInitAt = [&](unsigned Index) -> std::pair<Expr *, bool> {
+  auto getInitAt = [&](uint64_t Index) -> std::pair<Expr *, bool> {
     if (Init) {
       if (isa<ImplicitValueInitExpr>(Init))
         return {nullptr, true};
@@ -122,12 +140,24 @@ static void checkValueTerminatedInit(Sema &S, SourceLocation Loc,
   // Recursively check each element of an array.
   // If the array has a __terminated_by attribute, don't check the terminator
   // at the end. The element at the end cannot be used anyway.
+  // A per-element walk costs time linear in the declared size (issue 10:
+  // `double a[1000000004]` took 31 s at -fsyntax-only), so skip it when no
+  // element can hold a value-terminated type, and otherwise stop one past the
+  // explicit initializers: every element after them gets the same arguments
+  // from getInitAt, so the first one stands for the rest. The size is 64-bit;
+  // narrowing it to unsigned skipped elements of arrays over 2^32.
   if (const auto *CAT = S.Context.getAsConstantArrayType(T)) {
     QualType ET = CAT->getElementType();
-    unsigned End = CAT->getSize().getZExtValue();
+    uint64_t End = holdsValueTerminatedType(S.Context, ET)
+                       ? CAT->getSize().getZExtValue()
+                       : 0;
     if (VTT && End > 0)
       --End;
-    for (unsigned Index = 0; Index < End; ++Index) {
+    uint64_t Explicit = 0;
+    if (auto *ILE = dyn_cast_or_null<InitListExpr>(Init))
+      Explicit = ILE->getNumInits();
+    End = std::min(End, Explicit + 1);
+    for (uint64_t Index = 0; Index < End; ++Index) {
       Expr *I;
       bool ZI;
       std::tie(I, ZI) = getInitAt(Index);
@@ -693,6 +723,10 @@ class InitListChecker {
   void diagnoseInitOverride(Expr *OldInit, SourceRange NewInitRange,
                             bool UnionOverride = false,
                             bool FullyOverwritten = true) {
+    // Part of a whole value replaced: the rest may depend on it (a count and
+    // its pointer).
+    if (SemaRef.getLangOpts().SafeC && !VerifyOnly && !FullyOverwritten)
+      SemaRef.SafeCDiag(NewInitRange.getBegin(), "init-override");
     // Overriding an initializer via a designator is valid with C99 designated
     // initializers, but ill-formed with C++20 designated initializers.
     unsigned DiagID =
@@ -2600,7 +2634,9 @@ void InitListChecker::CheckFlexibleArrayInitCount(InitListExpr *IList) {
   if (!RD || !RD->hasFlexibleArrayMember())
     return;
 
-  assert(IList->getNumInits() > 0);
+  // '= {}' on a union holding such a struct initializes nothing (issue 34).
+  if (IList->getNumInits() == 0)
+    return;
   Expr *InitExpr = IList->getInit(IList->getNumInits() - 1);
   assert(!InitExpr->containsErrors());
   if (!InitExpr->getType()->isArrayType())
@@ -2610,7 +2646,10 @@ void InitListChecker::CheckFlexibleArrayInitCount(InitListExpr *IList) {
   for (FieldDecl *FD : RD->fields())
     Field = FD;
   assert(Field);
-  assert(Field->getType()->isIncompleteArrayType());
+  // A union holding a struct that ends in a flexible array is marked as having
+  // one too, but its own last field need not be that array (it asserted).
+  if (!Field->getType()->isIncompleteArrayType())
+    return;
 
   SourceLocation BestSourceLoc = InitExpr->getBeginLoc();
   if (BestSourceLoc.isInvalid())
@@ -2667,7 +2706,13 @@ void InitListChecker::CheckFlexibleArrayInitCount(InitListExpr *IList) {
         Diag = true;
       }
     }
-  } else {
+  } else if (!SemaRef.getLangOpts().SafeC ||
+             !isa<ImplicitValueInitExpr>(InitExpr)) {
+    // In Safe C only an array that is written needs a count. One left out of
+    // the initializer has no elements (C11 6.7.9p9 ignores it), and without
+    // a count every index into it traps, so nothing unchecked can follow.
+    // This is a system header's struct cmsghdr inside a union (issue 34).
+    // With a count, the branch above still checks that the count is 0.
     SemaRef.Diag(BestSourceLoc,
                  diag::err_bounds_safety_flexible_global_not_counted);
     Diag = true;
@@ -8186,6 +8231,162 @@ static void CheckMoveOnConstruction(Sema &S, const Expr *InitExpr,
       << FixItHint::CreateRemoval(SourceRange(RParen, RParen));
 }
 
+// Safe C: does a call keep a terminated-string argument passed to \p Parm only
+// for the call? The checked conversion inserted for it holds only while the
+// callee runs. True for a '_Noescape' parameter, for the C library's string
+// readers (whether declared by a system header or by hand), for other system
+// functions except the few that retain their string, and (inferred) for a
+// parameter of a function whose body is already visible in this file and only
+// reads it. \p Seen breaks recursion: a parameter already being inferred is
+// assumed kept only for the call (a greatest fixpoint: a cycle of calls that
+// only pass the pointer along never stores it).
+static bool
+SafeCParmCallScoped(Sema &S, const ParmVarDecl *Parm,
+                    llvm::SmallPtrSetImpl<const ParmVarDecl *> &Seen);
+
+// The use of \p Parm at \p E (a DeclRefExpr in its function's body) only
+// reads it: a comparison, a test, an element read, or an argument to a
+// parameter that is itself call-scoped. Anything else (a return, a store,
+// an initializer, arithmetic, '&', a cast, a variadic argument of a function
+// that is not a known C library reader) may keep it.
+static bool
+SafeCUseOnlyReads(Sema &S, ParentMap &PM, const Expr *E,
+                  llvm::SmallPtrSetImpl<const ParmVarDecl *> &Seen) {
+  const Stmt *Cur = E;
+  const Stmt *P = PM.getParent(Cur);
+  // The DeclRefExpr is an lvalue; reading it is the LValueToRValue cast.
+  while (P && isa<ParenExpr>(P)) {
+    Cur = P;
+    P = PM.getParent(P);
+  }
+  const auto *Read = dyn_cast_or_null<ImplicitCastExpr>(P);
+  if (!Read || Read->getCastKind() != CK_LValueToRValue)
+    return false;
+  Cur = Read;
+  P = PM.getParent(Cur);
+  bool ToBool = false;
+  while (P && (isa<ParenExpr>(P) || isa<ImplicitCastExpr>(P))) {
+    if (const auto *IC = dyn_cast<ImplicitCastExpr>(P)) {
+      if (IC->getCastKind() == CK_PointerToBoolean)
+        ToBool = true;
+      else if (IC->getCastKind() != CK_NoOp &&
+               IC->getCastKind() != CK_BoundsSafetyPointerCast)
+        return false;
+    }
+    Cur = P;
+    P = PM.getParent(P);
+  }
+  if (!P)
+    return false;
+  if (ToBool)
+    return true;
+  if (const auto *BO = dyn_cast<BinaryOperator>(P))
+    return BO->isComparisonOp() || BO->isLogicalOp();
+  if (const auto *UO = dyn_cast<UnaryOperator>(P)) {
+    if (UO->getOpcode() == UO_LNot)
+      return true;
+    if (UO->getOpcode() != UO_Deref)
+      return false;
+  } else if (const auto *AS = dyn_cast<ArraySubscriptExpr>(P)) {
+    if (AS->getBase() != Cur)
+      return false;
+  } else if (const auto *Call = dyn_cast<CallExpr>(P)) {
+    const FunctionDecl *Callee = Call->getDirectCallee();
+    if (!Callee || Call->getCallee() == Cur)
+      return false;
+    for (unsigned I = 0, N = Call->getNumArgs(); I != N; ++I) {
+      if (Call->getArg(I) != Cur)
+        continue;
+      if (I < Callee->getNumParams())
+        return SafeCParmCallScoped(S, Callee->getParamDecl(I), Seen);
+      // A variadic argument: only the C library's readers (printf).
+      return Callee->getIdentifier() && Callee->isExternC() &&
+             llvm::is_contained({"printf", "fprintf", "snprintf", "sprintf",
+                                 "dprintf", "sscanf"},
+                                Callee->getName());
+    }
+    return false;
+  } else {
+    return false;
+  }
+  // An element read (pc[i], *pc): the element must be read, not have its
+  // address taken or be written.
+  const auto *ElemRead =
+      dyn_cast_or_null<ImplicitCastExpr>(PM.getParentIgnoreParens(P));
+  return ElemRead && ElemRead->getCastKind() == CK_LValueToRValue;
+}
+
+static bool
+SafeCParmCallScoped(Sema &S, const ParmVarDecl *Parm,
+                    llvm::SmallPtrSetImpl<const ParmVarDecl *> &Seen) {
+  if (Parm->hasAttr<NoEscapeAttr>())
+    return true;
+  const auto *Callee = dyn_cast_or_null<FunctionDecl>(Parm->getDeclContext());
+  if (!Callee)
+    return false;
+  StringRef Name = Callee->getIdentifier() && Callee->isExternC()
+                       ? Callee->getName()
+                       : StringRef();
+  // These few keep their string.
+  bool Retains = llvm::is_contained(
+      {"strtok", "strtok_r", "strsep", "setenv", "putenv", "setbuf", "setvbuf"},
+      Name);
+  if (Retains)
+    return false;
+  bool LibcReader = llvm::is_contained(
+      {"strlen",      "strnlen", "strcmp",   "strncmp",   "strcasecmp",
+       "strncasecmp", "strcoll", "strchr",   "strrchr",   "strstr",
+       "strspn",      "strcspn", "strpbrk",  "strdup",    "strndup",
+       "strcpy",      "strcat",  "strlcpy",  "strlcat",   "puts",
+       "fputs",       "printf",  "fprintf",  "snprintf",  "sprintf",
+       "dprintf",     "vprintf", "vfprintf", "vsnprintf", "sscanf",
+       "atoi",        "atol",    "atoll",    "atof",      "strtol",
+       "strtoll",     "strtoul", "strtoull", "strtod",    "strtof",
+       "strtold",     "getenv",  "fopen",    "freopen",   "remove",
+       "rename",      "access",  "open",     "stat",      "lstat",
+       "mkdir",       "rmdir",   "unlink",   "chdir",     "system",
+       "perror"},
+      Name);
+  if (LibcReader || S.SourceMgr.isInSystemHeader(Parm->getLocation()))
+    return true;
+  // Inference: only from a body this file has already finished (a call
+  // before the definition, or inside it, does not see one), and only when
+  // that body is the one that runs. A weak definition can be replaced at
+  // link time, and a C99 inline definition may lose to an external one.
+  const FunctionDecl *Def = nullptr;
+  if (!Callee->hasBody(Def) || !Def || !Def->getBody() || Def->isWeak() ||
+      Def->hasAttr<WeakImportAttr>() ||
+      (Def->isInlined() && !Def->isInlineDefinitionExternallyVisible()))
+    return false;
+  unsigned Idx = Parm->getFunctionScopeIndex();
+  if (Idx >= Def->getNumParams())
+    return false;
+  const ParmVarDecl *DefParm = Def->getParamDecl(Idx);
+  if (DefParm->hasAttr<NoEscapeAttr>())
+    return true;
+  if (!Seen.insert(DefParm).second)
+    return true;
+  ParentMap PM(Def->getBody());
+  bool OnlyReads = true;
+  struct Uses : RecursiveASTVisitor<Uses> {
+    const ParmVarDecl *P;
+    SmallVector<const DeclRefExpr *, 8> Refs;
+    bool VisitDeclRefExpr(DeclRefExpr *DRE) {
+      if (DRE->getDecl() == P)
+        Refs.push_back(DRE);
+      return true;
+    }
+  } U;
+  U.P = DefParm;
+  U.TraverseStmt(Def->getBody());
+  for (const DeclRefExpr *DRE : U.Refs)
+    if (!SafeCUseOnlyReads(S, PM, DRE, Seen)) {
+      OnlyReads = false;
+      break;
+    }
+  return OnlyReads;
+}
+
 static void CheckForNullPointerDereference(Sema &S, const Expr *E) {
   // Check to see if we are dereferencing a null pointer.  If so, this is
   // undefined behavior, so warn about it.  This only handles the pattern
@@ -8890,6 +9091,68 @@ ExprResult InitializationSequence::Perform(Sema &S,
       QualType SourceType = CurInit.get()->getType();
       Expr *Init = CurInit.get();
 
+      // Safe C: a trusted (system or legacy header) function taking an
+      // unannotated `const char *` and no length can only mean a terminated
+      // string, which it reads to the end. Give a buffer the same call-time
+      // check a terminated parameter gets (scan within its bounds, trap if no
+      // terminator), so the callee cannot read past it.
+      if (S.getLangOpts().SafeC && Entity.isParameterKind() &&
+          !Init->containsErrors())
+        if (const auto *PVD =
+                dyn_cast_or_null<ParmVarDecl>(Entity.getDecl());
+            PVD && S.SourceMgr.isInSystemHeader(PVD->getLocation())) {
+          const auto *Callee =
+              dyn_cast_or_null<FunctionDecl>(PVD->getDeclContext());
+          const auto *PT = Step->Type->getAs<PointerType>();
+          QualType Pointee = PT ? PT->getPointeeType() : QualType();
+          // A length is unsigned, or a size_t (ssize_t... any *size_t
+          // typedef); a signed int mode or flag is not (access, open). Wrongly
+          // taking a signed length for a flag only adds the terminator check.
+          auto IsLength = [](const ParmVarDecl *P) {
+            QualType T = P->getType();
+            if (!T->isIntegerType())
+              return false;
+            for (QualType U = T;;) {
+              if (const auto *TT = U->getAs<TypedefType>()) {
+                if (TT->getDecl()->getName().ends_with("size_t"))
+                  return true;
+                U = TT->desugar();
+                continue;
+              }
+              break;
+            }
+            return T->isUnsignedIntegerType();
+          };
+          bool NoLength =
+              Callee && llvm::none_of(Callee->parameters(), IsLength);
+          // Only an unannotated (single) parameter, and only for calls
+          // from checked code: a parameter that carries its own bounds
+          // already has them, and system headers' calls are trusted.
+          if (PT && NoLength && Pointee.isConstQualified() &&
+              (Pointee->isCharType() || Pointee->isWideCharType()) &&
+              !Step->Type->isValueTerminatedType() &&
+              !Step->Type->isBoundsAttributedType() &&
+              !PT->isIndexable() && !PT->isBidiIndexable() &&
+              !PT->isUnsafeIndexable() &&
+              !S.SourceMgr.isInSystemHeader(Init->getExprLoc())) {
+            ExprResult Src = S.DefaultFunctionArrayLvalueConversion(Init);
+            const auto *SrcPT = Src.isUsable()
+                                    ? Src.get()->getType()->getAs<PointerType>()
+                                    : nullptr;
+            if (SrcPT && (SrcPT->isIndexable() || SrcPT->isBidiIndexable())) {
+              SourceLocation Loc = Src.get()->getExprLoc();
+              ExprResult Conv = S.BuildTerminatedByFromIndexableExpr(
+                  IntegerLiteral::Create(S.Context, llvm::APInt(32, 0),
+                                         S.Context.IntTy, Loc),
+                  Src.get(), /*PointerToTerminatorExpr=*/nullptr, Loc, Loc);
+              if (Conv.isUsable()) {
+                Init = Conv.get();
+                CurInit = Conv;
+              }
+            }
+          }
+        }
+
       // Save off the initial CurInit in case we need to emit a diagnostic
       ExprResult InitialCurInit = Init;
       ExprResult Result = Init;
@@ -8898,6 +9161,74 @@ ExprResult InitializationSequence::Perform(Sema &S,
           Entity.getKind() == InitializedEntity::EK_Parameter_CF_Audited);
       if (Result.isInvalid())
         return ExprError();
+
+      // Safe C: passing a pointer that carries bounds (`char buf[N]`, a
+      // __counted_by pointer) where a __null_terminated parameter is expected
+      // is the most common thing C does (strlen(buf), printf("%s", buf)).
+      // Instead of demanding an explicit conversion, insert the checked one:
+      // it scans for the terminator within the bounds and traps if there is
+      // none. Only for call arguments: the string is valid at the call, and a
+      // longer-lived terminated pointer (a field, a global) keeps the explicit
+      // rule, because writes through the original pointer could later erase
+      // the terminator.
+      // An argument that already has an error keeps it; building the checked
+      // conversion around a RecoveryExpr crashes the constant evaluator.
+      // The check holds only while the callee runs, so the callee must not
+      // keep the pointer (SafeCParmCallScoped).
+      const ParmVarDecl *SafeCParm =
+          Entity.isParameterKind() ? dyn_cast_or_null<ParmVarDecl>(Entity.getDecl()) : nullptr;
+      bool SafeCCallScoped = false;
+      if (SafeCParm) {
+        llvm::SmallPtrSet<const ParmVarDecl *, 4> Seen;
+        SafeCCallScoped = SafeCParmCallScoped(S, SafeCParm, Seen);
+      }
+      if (S.getLangOpts().SafeC && Entity.isParameterKind() &&
+          !InitialCurInit.get()->containsErrors() &&
+          ConvTy ==
+              AssignConvertType::
+                  IncompatibleNonValueTerminatedToValueTerminatedPointer) {
+        // Still insert the checked conversion (so the plain bounds-safety
+        // error does not follow), but say why a retaining callee is wrong.
+        if (!SafeCCallScoped && SafeCParm) {
+          // A local pointer variable passed here usually holds a literal:
+          // declaring it a string is the fix that always works.
+          const auto *Var = dyn_cast<DeclRefExpr>(
+              InitialCurInit.get()->IgnoreParenImpCasts());
+          const auto *VD = Var ? dyn_cast<VarDecl>(Var->getDecl()) : nullptr;
+          bool Local = VD && VD->hasLocalStorage() &&
+                       VD->getType()->isPointerType();
+          S.Diag(InitialCurInit.get()->getExprLoc(),
+                 diag::warn_safe_c_string_retained)
+              << SafeCParm << Local << (Local ? VD->getName() : StringRef())
+              << InitialCurInit.get()->getSourceRange();
+        }
+        const auto *VTT = Step->Type->getAs<ValueTerminatedType>();
+        // An array argument (char buf[N]) has not decayed yet; decaying it
+        // gives the bounds-carrying pointer the conversion needs.
+        // Result already carries an implicit cast to the parameter type; start
+        // from the argument as written.
+        ExprResult Src =
+            S.DefaultFunctionArrayLvalueConversion(InitialCurInit.get());
+        const auto *SrcPT = Src.isUsable()
+                                ? Src.get()->getType()->getAs<PointerType>()
+                                : nullptr;
+        if (VTT && SrcPT &&
+            (SrcPT->isIndexable() || SrcPT->isBidiIndexable())) {
+          SourceLocation Loc = Src.get()->getExprLoc();
+          ExprResult Conv = S.BuildTerminatedByFromIndexableExpr(
+              VTT->getTerminatorExpr(), Src.get(),
+              /*PointerToTerminatorExpr=*/nullptr, Loc, Loc);
+          if (Conv.isUsable()) {
+            ExprResult Retry = Conv;
+            AssignConvertType RetryTy = S.CheckSingleAssignmentConstraints(
+                Step->Type, Retry, true, false);
+            if (Retry.isUsable() && RetryTy == AssignConvertType::Compatible) {
+              Result = Retry;
+              ConvTy = RetryTy;
+            }
+          }
+        }
+      }
       CurInit = Result;
 
       /* TO_UPSTREAM(BoundsSafety) ON*/

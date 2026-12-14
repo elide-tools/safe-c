@@ -1775,6 +1775,49 @@ defm apple_pragma_pack : BoolFOption<"apple-pragma-pack",
   PosFlag<SetTrue, [], [ClangOption, CC1Option],
           "Enable Apple gcc-compatible #pragma pack handling">,
   NegFlag<SetFalse>>;
+def fnullability_default_EQ : Joined<["-"], "fnullability-default=">,
+  Group<f_Group>, Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Set default nullability for unannotated pointers (unspecified, nullable, nonnull)">,
+  Values<"unspecified,nullable,nonnull">, NormalizedValuesScope<"clang::NullabilityKind">,
+  NormalizedValues<["Unspecified", "Nullable", "NonNull"]>,
+  MarshallingInfoEnum<LangOpts<"NullabilityDefault">, "Unspecified">;
+
+// The driver expands -fsafe-c into -fbounds-safety, -fnullability-safety and
+// -fnullability-default=nonnull unless each is given explicitly.
+defm safe_c : BoolFOption<"safe-c",
+  LangOpts<"SafeC">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Enable Safe C: bounds safety, nullability safety with nonnull "
+          "default, and errors for operations that can be undefined behavior">,
+  NegFlag<SetFalse>>;
+// Safe C++: a memory-safe subset of C++ checked by the lifetime analysis
+// (borrows, invalidation, moves) plus bans on unsafe constructs; bounds come
+// from hardened libc++.
+defm safe_cxx : BoolFOption<"safe-cxx",
+  LangOpts<"SafeCXX">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Enable Safe C++: reject dangling references, invalidated iterators, "
+          "use after move and unsafe constructs; trap out-of-bounds access">,
+  NegFlag<SetFalse>>;
+defm nullability_safety : BoolFOption<"nullability-safety",
+  LangOpts<"NullabilitySafety">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Enable flow-sensitive nullability analysis">,
+  NegFlag<SetFalse>>;
+defm nullability_libc_nullable_returns : BoolFOption<"nullability-libc-nullable-returns",
+  LangOpts<"NullabilityLibcNullableReturns">, DefaultTrue,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Don't treat C library functions that return null on failure "
+          "(malloc, fopen, ...) as returning nullable pointers in "
+          "flow-sensitive nullability analysis">,
+  PosFlag<SetTrue>>;
+defm nullability_libc_nonnull_params : BoolFOption<"nullability-libc-nonnull-params",
+  LangOpts<"NullabilityLibcNonnullParams">, DefaultTrue,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Don't treat C library and POSIX pointer parameters that must not "
+          "be null (strlen, fclose, ...) as nonnull in flow-sensitive "
+          "nullability analysis">,
+  PosFlag<SetTrue>>;
 defm xl_pragma_pack : BoolFOption<"xl-pragma-pack",
   LangOpts<"XLPragmaPack">, DefaultFalse,
   PosFlag<SetTrue, [], [ClangOption, CC1Option],

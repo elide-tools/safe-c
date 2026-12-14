@@ -1650,8 +1650,12 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
   //   function call is used by the caller, the behavior is undefined.
   if (getLangOpts().CPlusPlus && !FD->hasImplicitReturnZero() && !SawAsmBlock &&
       !FD->getReturnType()->isVoidType() && Builder.GetInsertBlock()) {
+    // Safe C++: falling off the end traps at every optimization level
+    // (Darwin defaults to -fno-strict-return, which returns garbage).
+    bool SafeCXXTrap = getLangOpts().SafeCXX;
     bool ShouldEmitUnreachable =
         CGM.getCodeGenOpts().StrictReturn ||
+        SafeCXXTrap ||
         !CGM.MayDropFunctionReturn(FD->getASTContext(), FD->getReturnType());
     if (SanOpts.has(SanitizerKind::Return)) {
       auto CheckOrdinal = SanitizerKind::SO_Return;
@@ -1661,13 +1665,23 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
       EmitCheck(std::make_pair(IsFalse, CheckOrdinal), CheckHandler,
                 EmitCheckSourceLocation(FD->getLocation()), {});
     } else if (ShouldEmitUnreachable) {
-      if (CGM.getCodeGenOpts().OptimizationLevel == 0)
+      if (CGM.getCodeGenOpts().OptimizationLevel == 0 || SafeCXXTrap)
         EmitTrapCall(llvm::Intrinsic::trap);
     }
     if (SanOpts.has(SanitizerKind::Return) || ShouldEmitUnreachable) {
       Builder.CreateUnreachable();
       Builder.ClearInsertionPoint();
     }
+  }
+
+  // Safe C: an enum can hold a value no enumerator names, so a switch over
+  // all of them can still fall off the end; the caller must not get garbage.
+  if (getLangOpts().SafeC && !getLangOpts().CPlusPlus &&
+      !FD->hasImplicitReturnZero() && !SawAsmBlock &&
+      !FD->getReturnType()->isVoidType() && Builder.GetInsertBlock()) {
+    EmitTrapCall(llvm::Intrinsic::trap);
+    Builder.CreateUnreachable();
+    Builder.ClearInsertionPoint();
   }
 
   // Emit the standard function epilogue.
@@ -2834,6 +2848,7 @@ llvm::Value *CodeGenFunction::EmitAnnotationCall(llvm::Function *AnnotationFn,
 void CodeGenFunction::EmitVarAnnotations(const VarDecl *D, llvm::Value *V) {
   assert(D->hasAttr<AnnotateAttr>() && "no annotate attribute");
   for (const auto *I : D->specific_attrs<AnnotateAttr>())
+    if (!I->getAnnotation().starts_with("safec_")) // Safe C kinds: Sema only
     EmitAnnotationCall(CGM.getIntrinsic(llvm::Intrinsic::var_annotation,
                                         {V->getType(), CGM.ConstGlobalsPtrTy}),
                        V, I->getAnnotation(), D->getLocation(), I);
@@ -2852,6 +2867,8 @@ Address CodeGenFunction::EmitFieldAnnotations(const FieldDecl *D,
                                        {IntrinTy, CGM.ConstGlobalsPtrTy});
 
   for (const auto *I : D->specific_attrs<AnnotateAttr>()) {
+    if (I->getAnnotation().starts_with("safec_")) // Safe C kinds: Sema only
+      continue;
     // FIXME Always emit the cast inst so we can differentiate between
     // annotation on the first field of a struct and annotation on the struct
     // itself.

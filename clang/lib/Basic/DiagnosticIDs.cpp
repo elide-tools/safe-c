@@ -575,6 +575,15 @@ DiagnosticIDs::getDiagnosticSeverity(unsigned DiagID, SourceLocation Loc,
   if (Mapping.getSeverity() != diag::Severity())
     Result = Mapping.getSeverity();
 
+  // Safe C: unsilenceable diagnostics are errors except in system headers.
+  if (Diag.isUnsilenceable(DiagID)) {
+    if (Diag.hasSourceManager() && State->SuppressSystemWarnings &&
+        !Diag.getForceSystemWarnings() &&
+        shouldSuppressAsSystemWarning(DiagID, Loc, Diag))
+      return diag::Severity::Ignored;
+    return diag::Severity::Error;
+  }
+
   // Upgrade ignored diagnostics if -Weverything is enabled.
   if (State->EnableAllWarnings && Result == diag::Severity::Ignored &&
       !Mapping.isUser() &&

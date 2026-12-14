@@ -71,6 +71,28 @@ bool CIRGenerator::verifyModule() const { return cgm->verifyModule(); }
 
 mlir::ModuleOp CIRGenerator::getModule() const { return cgm->getModule(); }
 
+llvm::StringRef CIRGenerator::getRecordTypeName(const clang::RecordDecl *rd) {
+  // Only a type codegen already made: making one now could reach a type CIR
+  // cannot build (a block pointer field) in a struct nothing uses.
+  cir::RecordType rt = cgm->getTypes().lookupRecordDeclType(rd);
+  return rt && rt.getName() ? rt.getName().getValue() : llvm::StringRef();
+}
+
+const Decl *CIRGenerator::getDeclForMangledName(llvm::StringRef mangledName) {
+  GlobalDecl result;
+  if (!cgm->lookupRepresentativeDecl(mangledName, result))
+    return nullptr;
+  const Decl *decl = result.getCanonicalDecl().getDecl();
+  if (auto *fd = dyn_cast<FunctionDecl>(decl)) {
+    if (fd->hasBody(fd))
+      return fd;
+  } else if (auto *td = dyn_cast<TagDecl>(decl)) {
+    if (auto *def = td->getDefinition())
+      return def;
+  }
+  return decl;
+}
+
 bool CIRGenerator::HandleTopLevelDecl(DeclGroupRef group) {
   if (diags.hasUnrecoverableErrorOccurred())
     return true;
@@ -203,4 +225,12 @@ void CIRGenerator::HandleVTable(CXXRecordDecl *rd) {
     return;
 
   cgm->emitVTable(rd);
+}
+
+void CIRGenerator::emitEvenIfUnused(
+    llvm::ArrayRef<const clang::FunctionDecl *> fns) {
+  if (diags.hasErrorOccurred() || !cgm)
+    return;
+  for (const clang::FunctionDecl *fd : fns)
+    (void)cgm->getAddrOfFunction(clang::GlobalDecl(fd));
 }

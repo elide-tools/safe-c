@@ -66,8 +66,13 @@ static CIRGenCXXABI *createCXXABI(CIRGenModule &cgm) {
   case TargetCXXABI::Fuchsia:
   case TargetCXXABI::iOS:
   case TargetCXXABI::WatchOS:
-  case TargetCXXABI::GenericMIPS:
   case TargetCXXABI::WebAssembly:
+    // C has no C++ ABI to differ in (Safe C checks C compiled for the browser);
+    // the WebAssembly C++ ABI changes are not done.
+    if (!cgm.getLangOpts().CPlusPlus)
+      return CreateCIRGenItaniumCXXABI(cgm);
+    [[fallthrough]];
+  case TargetCXXABI::GenericMIPS:
   case TargetCXXABI::XL:
   case TargetCXXABI::Microsoft:
     cgm.errorNYI("createCXXABI: C++ ABI kind");
@@ -1492,6 +1497,7 @@ void CIRGenModule::emitGlobalVarDefinition(const clang::VarDecl *vd,
       } else {
         errorNYI(vd->getSourceRange(),
                  "emitGlobalVarDefinition: static initializer");
+        return; // (there is no initializer to go on with)
       }
     } else {
       init = initializer;
@@ -3849,6 +3855,17 @@ CharUnits CIRGenModule::computeNonVirtualBaseClassOffset(
 
 DiagnosticBuilder CIRGenModule::errorNYI(SourceLocation loc,
                                          llvm::StringRef feature) {
+  // Under Safe C every function goes through ClangIR for the ownership check,
+  // so a construct ClangIR lacks is the user's problem, not a compiler
+  // developer's: say what to do about it.
+  if (getLangOpts().SafeC) {
+    unsigned diagID = diags.getCustomDiagID(
+        DiagnosticsEngine::Error,
+        "Safe C cannot check this yet: its ownership check runs on ClangIR, "
+        "which does not support it (%0); write it another way, or move it "
+        "into a small function marked '__unsafe'");
+    return diags.Report(loc, diagID) << feature;
+  }
   unsigned diagID = diags.getCustomDiagID(
       DiagnosticsEngine::Error, "ClangIR code gen Not Yet Implemented: %0");
   return diags.Report(loc, diagID) << feature;
@@ -4142,6 +4159,11 @@ CIRGenModule::getOrCreateAnnotationArgs(const AnnotateAttr *attr) {
                    dyn_cast<clang::IntegerLiteral>(e->IgnoreParenCasts())) {
       auto intTy = builder.getIntegerType(intE->getValue().getBitWidth());
       args.push_back(builder.getIntegerAttr(intTy, intE->getValue()));
+    } else if (Expr::EvalResult r; getLangOpts().SafeC &&
+                                   e->EvaluateAsInt(r, getASTContext())) {
+      llvm::APSInt v = r.Val.getInt();
+      args.push_back(builder.getIntegerAttr(
+          builder.getIntegerType(v.getBitWidth()), v));
     } else {
       errorNYI(e->getExprLoc(), "annotation argument expression");
     }

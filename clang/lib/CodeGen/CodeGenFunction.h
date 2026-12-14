@@ -2211,6 +2211,15 @@ private:
   llvm::BasicBlock *TerminateLandingPad = nullptr;
   llvm::BasicBlock *TerminateHandler = nullptr;
   llvm::SmallVector<llvm::BasicBlock *, 2> TrapBBs;
+  /// Safe C: the one block a function's failed checks branch to, and the phi
+  /// that says which check failed (its location record).
+  llvm::BasicBlock *SafeCPanicBB = nullptr;
+  llvm::PHINode *SafeCPanicPhi = nullptr;
+  /// Safe C: emits 'D + N <= S || S + N <= D' on the integer addresses of a
+  /// copy's two ranges, tagged for SafeCOverlapFoldPass. The caller ors in
+  /// its own escape ('D == S' or 'N == 0').
+  llvm::Value *EmitSafeCRangesApart(llvm::Value *Dest, llvm::Value *Src,
+                                    llvm::Value *Size);
 
   /// Terminate funclets keyed by parent funclet pad.
   llvm::MapVector<llvm::Value *, llvm::BasicBlock *> TerminateFunclets;
@@ -4422,6 +4431,9 @@ public:
   /// Same as EmitLValue but additionally we generate checking code to
   /// guard against undefined behavior.  This is only suitable when we know
   /// that the address will be used to access the object.
+  /// The operand of '&': like EmitLValue, but a subscript is not an access.
+  LValue EmitLValueForAddrOf(const Expr *E);
+
   LValue EmitCheckedLValue(const Expr *E, TypeCheckKind TCK);
 
   RValue convertTempToRValue(Address addr, QualType type, SourceLocation Loc);

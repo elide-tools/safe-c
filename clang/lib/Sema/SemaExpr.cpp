@@ -14,6 +14,7 @@
 #include "DynamicCountPointerAssignmentAnalysis.h"
 #include "TreeTransform.h"
 #include "UsedDeclVisitor.h"
+#include "SafeCState.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ASTDiagnostic.h"
@@ -29,6 +30,7 @@
 #include "clang/AST/EvaluatedExprVisitor.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/FormatString.h"
 #include "clang/AST/ExprObjC.h"
 #include "clang/AST/MangleNumberingContext.h"
 #include "clang/AST/OperationKinds.h"
@@ -2181,9 +2183,12 @@ QualType Sema::UsualArithmeticConversions(ExprResult &LHS, ExprResult &RHS,
   QualType RHSType = RHS.get()->getType().getUnqualifiedType();
 
   // BoundsSafety: "pointer" op "pointer" -> cast it to raw pointer.
+  // (Not for 'p += q': its LHS is still a glvalue, which this cast cannot take,
+  // and pointer-to-pointer compound assignment is an error the caller reports.)
   auto *LPTy = LHSType->getAs<PointerType>();
   auto *RPTy = RHSType->getAs<PointerType>();
-  if (ACK != ArithConvKind::Conditional && LPTy && RPTy &&
+  if (ACK != ArithConvKind::Conditional && ACK != ArithConvKind::CompAssign &&
+      LPTy && RPTy &&
       (!LPTy->hasRawPointerLayout() || !RPTy->hasRawPointerLayout())) {
     if (!LPTy->hasRawPointerLayout())
       LHS = ImpCastExprToType(LHS.get(),
@@ -2201,8 +2206,16 @@ QualType Sema::UsualArithmeticConversions(ExprResult &LHS, ExprResult &RHS,
   if (Context.hasSameType(LHSType, RHSType)
       /* TO_UPSTREAM(BoundsSafety) ON*/
       && (!Context.getLangOpts().BoundsSafety ||
-          Context.canMergeTypeBounds(LHSType, RHSType) ==
-              ASTContext::BSPTMK_CanMerge)
+          (Context.canMergeTypeBounds(LHSType, RHSType) ==
+               ASTContext::BSPTMK_CanMerge &&
+           // getCommonSugaredType keeps count and terminator sugar only when
+           // both sides have it (ptr += ptr with one counted side asserted).
+           LHSType->isCountAttributedType() ==
+               RHSType->isCountAttributedType() &&
+           LHSType->isValueTerminatedType() ==
+               RHSType->isValueTerminatedType() &&
+           LHSType->isDynamicRangePointerType() ==
+               RHSType->isDynamicRangePointerType()))
       /* TO_UPSTREAM(BoundsSafety) OFF*/
   )
     return Context.getCommonSugaredType(LHSType, RHSType);
@@ -5886,6 +5899,41 @@ void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
   }
 }
 
+/// Safe C: for `p[i]` where `p` is an unannotated pointer parameter and the
+/// same function has an integer parameter named like an element count, a
+/// fix-it that inserts `__counted_by(<count>)` after the `*`. Only count-like
+/// names: a `size` parameter often means bytes, and a wrong guess is worse
+/// than no fix-it.
+static FixItHint safeCCountedByFixIt(const Expr *Base) {
+  const auto *DRE = dyn_cast<DeclRefExpr>(Base->IgnoreParenImpCasts());
+  const auto *PVD = DRE ? dyn_cast<ParmVarDecl>(DRE->getDecl()) : nullptr;
+  const auto *FD =
+      PVD ? dyn_cast_or_null<FunctionDecl>(PVD->getDeclContext()) : nullptr;
+  if (!FD || !PVD->getTypeSourceInfo())
+    return FixItHint();
+  const ParmVarDecl *Count = nullptr;
+  for (const ParmVarDecl *P : FD->parameters()) {
+    if (P == PVD || !P->getType()->isIntegerType() || !P->getIdentifier())
+      continue;
+    StringRef N = P->getName();
+    if (N == "n" || N == "len" || N == "length" || N == "count" ||
+        N == "cnt" || N == "num" || N.starts_with("nelem") ||
+        N.ends_with("_len") || N.ends_with("_count")) {
+      Count = P;
+      break;
+    }
+  }
+  if (!Count)
+    return FixItHint();
+  TypeLoc TL = PVD->getTypeSourceInfo()->getTypeLoc();
+  auto PTL = TL.getAsAdjusted<PointerTypeLoc>();
+  if (!PTL || PTL.getStarLoc().isMacroID())
+    return FixItHint();
+  return FixItHint::CreateInsertion(
+      PTL.getStarLoc().getLocWithOffset(1),
+      ("__counted_by(" + Count->getName() + ") ").str());
+}
+
 ExprResult
 Sema::CreateBuiltinArraySubscriptExpr(Expr *Base, SourceLocation LLoc,
                                       Expr *Idx, SourceLocation RLoc) {
@@ -5929,6 +5977,10 @@ Sema::CreateBuiltinArraySubscriptExpr(Expr *Base, SourceLocation LLoc,
   /*TO_UPSTREAM(BoundsSafety) ON*/
   auto diagnoseBoundsSafetyPointerSubscript = [&](QualType Ty) -> bool {
     const PointerType *PTy = Ty->getAs<PointerType>();
+    // An index holding an earlier error cannot be evaluated (and asserts);
+    // that error was already reported.
+    if (RHSExp->isValueDependent())
+      return true;
     // If the base of the array subscript expression is 'counted_by', it should
     // have been promoted to __bidi_indexable.
     assert(!Ty->isBoundsAttributedType());
@@ -5938,8 +5990,32 @@ Sema::CreateBuiltinArraySubscriptExpr(Expr *Base, SourceLocation LLoc,
         Diag(LLoc, diag::err_bounds_safety_pointer_subscript)
             << Ty->isValueTerminatedType() << BaseExpr
             << SourceRange(LHSExp->getBeginLoc(), RHSExp->getEndLoc());
-        return false;
+        // Under -fsafe-c the pointer is single only because it is
+        // unannotated; say so, and say what to write.
+        // The fix-it goes on its own note at the declaration: on the use's
+        // note, clang printed every line from the declaration down to the
+        // use, under the use's line number (issue 8: jsmn 292 vs 269).
+        if (getLangOpts().SafeC && !Ty->isValueTerminatedType()) {
+          Diag(BaseExpr->getExprLoc(), diag::note_safe_c_single_pointer)
+              << BaseExpr;
+          FixItHint FH = safeCCountedByFixIt(BaseExpr);
+          if (!FH.isNull())
+            SafeCDiag(FH.RemoveRange.getBegin(), "counted-by-here") << FH;
+        }
+        // A string parameter: say how to read it (usability round 2).
+        else if (getLangOpts().SafeC)
+          Diag(BaseExpr->getExprLoc(), diag::note_safe_c_terminated_subscript)
+              << BaseExpr;
+        // Safe C counts this error as one that leaves the AST valid, so the
+        // analyses keep running (Sema::hasUncompilableErrorOccurred). Keep the
+        // subscript, a plain C one, in the AST: dropping it dropped the
+        // enclosing return too, and the fall-off check then reported a
+        // missing return.
+        return getLangOpts().SafeC;
       }
+    } else if (getLangOpts().SafeC && PTy->isUnsafeIndexable()) {
+      Diag(LLoc, diag::warn_safe_c_escape)
+          << "indexing an '__unsafe_indexable' pointer";
     } else if (PTy->isIndexable() &&
                !IndexExpr->getType()->isUnsignedIntegerType()) {
       Expr::EvalResult RInt;
@@ -6683,6 +6759,10 @@ Sema::ConvertArgumentsForCall(CallExpr *Call, Expr *Fn,
                               ArrayRef<Expr *> Args,
                               SourceLocation RParenLoc,
                               bool IsExecConfig) {
+  if (getLangOpts().SafeC && Call &&
+      checkSafeCUnsafeFunction(*this, FDecl, Call->getExprLoc(), Args) &&
+      !isInSafeCUnsafeRegion(Call->getExprLoc()) && !inSafeCUnsafeParse())
+    return true;
   // Bail out early if calling a builtin with custom typechecking.
   // For HLSL builtin aliases, argument conversion is still needed because
   // overload resolution may have selected a conversion sequence (e.g.,
@@ -6822,6 +6902,99 @@ Sema::ConvertArgumentsForCall(CallExpr *Call, Expr *Fn,
   return false;
 }
 
+namespace {
+/// The data-argument indices of %s conversions, with their precision: a
+/// constant, -1 for none (they read up to the terminator), -2 for `*`.
+using SafeCPrecisions = llvm::SmallDenseMap<unsigned, int64_t, 4>;
+/// Collects them.
+class SafeCStringConversions
+    : public analyze_format_string::FormatStringHandler {
+public:
+  SafeCPrecisions &Out;
+  bool PercentN = false;
+  bool Wide = false;
+  explicit SafeCStringConversions(SafeCPrecisions &Out)
+      : Out(Out) {}
+  bool HandlePrintfSpecifier(const analyze_printf::PrintfSpecifier &FS,
+                             const char *, unsigned,
+                             const TargetInfo &) override {
+    if (FS.getConversionSpecifier().getKind() ==
+        analyze_format_string::ConversionSpecifier::nArg)
+      PercentN = true;
+    // '%ls' and '%S' read wide characters up to a zero nobody checks for.
+    if (FS.getConversionSpecifier().getKind() ==
+            analyze_format_string::ConversionSpecifier::SArg ||
+        (FS.getConversionSpecifier().getKind() ==
+             analyze_format_string::ConversionSpecifier::sArg &&
+         FS.getLengthModifier().getKind() !=
+             analyze_format_string::LengthModifier::None))
+      Wide = true;
+    if (FS.getConversionSpecifier().getKind() ==
+            analyze_format_string::ConversionSpecifier::sArg) {
+      using analyze_format_string::OptionalAmount;
+      const OptionalAmount &P = FS.getPrecision();
+      Out[FS.getArgIndex()] =
+          P.getHowSpecified() == OptionalAmount::NotSpecified ? -1
+          : P.getHowSpecified() == OptionalAmount::Constant
+              ? int64_t(P.getConstantAmount())
+              : -2;
+    }
+    return true;
+  }
+};
+} // namespace
+
+/// Safe C: for a printf-style callee, the %s data arguments; returns the call
+/// index of the first data argument, or 0 when there is nothing to check.
+static unsigned safeCPrintfStringArgs(Sema &S, const FunctionDecl *FD,
+                                      ArrayRef<Expr *> Args,
+                                      SafeCPrecisions &Out) {
+  for (const auto *FA : FD->specific_attrs<FormatAttr>()) {
+    FormatStringType T = Sema::GetFormatStringType(FA);
+    if (T != FormatStringType::Printf &&
+        T != FormatStringType::FreeBSDKPrintf &&
+        T != FormatStringType::OSLog)
+      continue;
+    unsigned FmtIdx = FA->getFormatIdx(), First = FA->getFirstArg();
+    if (FmtIdx == 0 || First == 0 || FmtIdx > Args.size())
+      continue;
+    const auto *SL = dyn_cast<StringLiteral>(
+        Args[FmtIdx - 1]->IgnoreParenImpCasts());
+    if (!SL || !SL->isOrdinary())
+      continue;
+    StringRef Fmt = SL->getString();
+    SafeCStringConversions H(Out);
+    analyze_format_string::ParsePrintfString(
+        H, Fmt.data(), Fmt.data() + Fmt.size(), S.getLangOpts(),
+        S.Context.getTargetInfo(), T == FormatStringType::FreeBSDKPrintf);
+    if (H.PercentN)
+      S.SafeCDiag(Args[FmtIdx - 1]->getExprLoc(), "printf-n");
+    if (H.Wide)
+      S.SafeCDiag(Args[FmtIdx - 1]->getExprLoc(), "wide-format") << FD;
+    return Out.empty() ? 0 : First - 1;
+  }
+  return 0;
+}
+
+/// Safe C: a bounded character buffer passed for %s becomes a checked
+/// terminated string (scan for the 0 within its bounds, trap if none).
+static Expr *safeCTerminatedStringArg(Sema &S, Expr *A) {
+  ExprResult Conv = S.DefaultFunctionArrayLvalueConversion(A);
+  if (!Conv.isUsable())
+    return A;
+  const auto *PT = Conv.get()->getType()->getAs<PointerType>();
+  if (!PT || !PT->getPointeeType()->isCharType() ||
+      !(PT->isIndexable() || PT->isBidiIndexable()))
+    return A;
+  SourceLocation Loc = A->getExprLoc();
+  Expr *Zero = IntegerLiteral::Create(
+      S.Context, llvm::APInt(S.Context.getIntWidth(S.Context.IntTy), 0),
+      S.Context.IntTy, Loc);
+  ExprResult NT = S.BuildTerminatedByFromIndexableExpr(
+      Zero, Conv.get(), /*PointerToTerminatorExpr=*/nullptr, Loc, Loc);
+  return NT.isUsable() ? NT.get() : A;
+}
+
 bool Sema::GatherArgumentsForCall(SourceLocation CallLoc, FunctionDecl *FDecl,
                                   const FunctionProtoType *Proto,
                                   unsigned FirstParam, ArrayRef<Expr *> Args,
@@ -6847,8 +7020,15 @@ bool Sema::GatherArgumentsForCall(SourceLocation CallLoc, FunctionDecl *FDecl,
       // but the bounds type can be implicit in -fbounds-safety, which is the
       // target of this (normal C is way more lax with type errors)
       if (getLangOpts().BoundsSafety && Arg->containsErrors() &&
-          !isa<DeclRefExpr>(Arg->IgnoreParenCasts()))
+          !isa<DeclRefExpr>(Arg->IgnoreParenCasts())) {
+        // Still record the argument, as a prvalue: skipping it shifted every
+        // later argument down one slot, and left an lvalue where constant
+        // evaluation (run by warnings on the enclosing expression) expects a
+        // value, which hit an assertion in ExprConstant.
+        ExprResult Conv = DefaultFunctionArrayLvalueConversion(Arg);
+        AllArgs.push_back(Conv.isUsable() ? Conv.get() : Arg);
         continue;
+      }
       /*TO_UPSTREAM(BoundsSafety) OFF*/
 
       if (RequireCompleteType(Arg->getBeginLoc(), ProtoArgType,
@@ -6942,7 +7122,40 @@ bool Sema::GatherArgumentsForCall(SourceLocation CallLoc, FunctionDecl *FDecl,
 
     // Otherwise do argument promotion, (C99 6.5.2.2p7).
     } else {
-      for (Expr *A : Args.slice(ArgIx)) {
+      SafeCPrecisions SafeCStrArgs;
+      unsigned SafeCFirstDataArg = 0;
+      if (getLangOpts().SafeC && getLangOpts().BoundsSafety && FDecl)
+        SafeCFirstDataArg = safeCPrintfStringArgs(*this, FDecl, Args,
+                                                  SafeCStrArgs);
+      for (unsigned J = ArgIx, N = Args.size(); J != N; ++J) {
+        Expr *A = Args[J];
+        // Safe C: a buffer printed with %s is scanned for its terminator
+        // within its bounds, and the call traps if there is none; printf
+        // keeps no copy of the pointer, so the check holds for the call.
+        if (SafeCFirstDataArg && J >= SafeCFirstDataArg &&
+            SafeCStrArgs.contains(J - SafeCFirstDataArg)) {
+          // With a precision the terminator may be missing if the buffer
+          // holds that many characters: an array's size shows it.
+          int64_t Prec = SafeCStrArgs.lookup(J - SafeCFirstDataArg);
+          const auto *CAT = Context.getAsConstantArrayType(
+              A->IgnoreParens()->getType());
+          if (A->getType()->isSinglePointerType() &&
+              !A->getType()->isValueTerminatedType() &&
+              A->getType()->getPointeeType()->isCharType() &&
+              !isa<StringLiteral>(A->IgnoreParenImpCasts()) && Prec != 1 &&
+              Prec != -2 &&
+              !A->isNullPointerConstant(Context,
+                                        Expr::NPC_ValueDependentIsNotNull))
+            SafeCDiag(A->getExprLoc(), "printf-single");
+          if (Prec == -2) {
+            const auto *PT = A->getType()->getAs<PointerType>();
+            if (!isa<StringLiteral>(A->IgnoreParenImpCasts()) &&
+                !A->getType()->isValueTerminatedType() && (CAT || PT))
+              SafeCDiag(A->getExprLoc(), "printf-star");
+          } else if (Prec < 0 || !CAT || CAT->getSize().ult(Prec)) {
+            A = safeCTerminatedStringArg(*this, A);
+          }
+        }
         ExprResult Arg = DefaultVariadicArgumentPromotion(A, CallType, FDecl);
         Invalid |= Arg.isInvalid();
         AllArgs.push_back(Arg.get());
@@ -8267,6 +8480,13 @@ bool Sema::CheckDynamicCountSizeForAssignment(
     SourceLocation Loc, const Twine &Designator,
     DependentValuesMap &DependentValues, Expr *LHSMemberBase) {
   const auto *LDCPTy = LHSTy->getAs<CountAttributedType>();
+  // A count naming a member of an anonymous struct or union was already an
+  // error; replacing that member in the count would build a field reference
+  // C cannot have (it asserted). Nothing more to check.
+  if (LDCPTy)
+    for (const auto &DI : LDCPTy->dependent_decls())
+      if (!isa<FieldDecl, VarDecl>(DI.getDecl()))
+        return true;
   // RHS may be a function or an array type.
   // Do not diagnose here. It must be the second time to visit this conversion.
   ExprResult RHS = DefaultFunctionArrayLvalueConversion(
@@ -8317,7 +8537,11 @@ bool Sema::CheckDynamicCountSizeForAssignment(
   const auto &ReplacingValues = Transform.GetReplacingValues();
 
   Expr::EvalResult Res;
-  if (CountExpr->EvaluateAsInt(Res, Context)) {
+  // A constant that does not fit in 64 bits (an __int128 or _BitInt count) is
+  // checked like an unknown one, at run time: the known-count path reads it as
+  // a uint64_t (it asserted).
+  if (CountExpr->EvaluateAsInt(Res, Context) &&
+      Res.Val.getInt().getSignificantBits() <= 64) {
     const llvm::APSInt &CountVal = Res.Val.getInt();
     return checkDynamicCountSizeForAssignmentWithKnownCount(
         *this, LHSTy, RHSExpr, Action, Loc, Designator, DependentValues,
@@ -10684,9 +10908,12 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
 
     if (auto RHSVTTy = RHSTy->getAs<ValueTerminatedType>()) {
       // The other type is value terminated. Try to cast this to VTT also.
+      // In an unevaluated operand (_Generic, sizeof, typeof) no code runs, so
+      // a missing terminator is not an error there: only the type is used.
       destType = S.Context.getValueTerminatedType(destType,
                                                   RHSVTTy->getTerminatorExpr());
-      if (!haveCommonTerminator(S.Context, LHS.get(), RHS.get())) {
+      if (!S.isUnevaluatedContext() &&
+          !haveCommonTerminator(S.Context, LHS.get(), RHS.get())) {
         const auto *DstPointerType = destType->getAs<ValueTerminatedType>();
         int SelectIsNullTerm =
             DstPointerType->getTerminatorValue(S.getASTContext()).isZero()
@@ -10715,7 +10942,8 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
       // The other type is value terminated. Try to cast this to VTT also.
       destType = S.Context.getValueTerminatedType(destType,
                                                   LHSVTTy->getTerminatorExpr());
-      if (!haveCommonTerminator(S.Context, LHS.get(), RHS.get())) {
+      if (!S.isUnevaluatedContext() &&
+          !haveCommonTerminator(S.Context, LHS.get(), RHS.get())) {
         const auto *DstPointerType = destType->getAs<ValueTerminatedType>();
         int SelectIsNullTerm =
             DstPointerType->getTerminatorValue(S.getASTContext()).isZero()
@@ -12711,7 +12939,10 @@ Sema::CheckValueTerminatedAssignmentConstraints(QualType LHSType,
              Context.hasSameUnqualifiedType(
                  Context.getCorrespondingSignedType(LPointee),
                  Context.getCorrespondingSignedType(RPointee)));
+        // After an earlier error RHSExpr may contain a RecoveryExpr, which is
+        // value dependent; evaluating it asserts.
         if (CompatiblePointees && RHSExpr->isPRValue() &&
+            !RHSExpr->isValueDependent() && !RHSExpr->containsErrors() &&
             RHSExpr->tryEvaluateTerminatorElement(Evald, Context) &&
             Evald.Val.isInt() &&
             llvm::APSInt::isSameValue(LVTT->getTerminatorValue(Context),
@@ -12897,6 +13128,8 @@ AssignConvertType Sema::CheckSingleAssignmentConstraints(QualType LHSType,
   ExprResult LocalRHS = CallerRHS;
   ExprResult &RHS = ConvertRHS ? CallerRHS : LocalRHS;
 
+  if (getLangOpts().SafeC && Diagnose)
+    checkSafeCFunctionConversion(*this, LHSType, RHS.get());
   if (const auto *LHSPtrType = LHSType->getAs<PointerType>()) {
     if (const auto *RHSPtrType = RHS.get()->getType()->getAs<PointerType>()) {
       if (RHSPtrType->getPointeeType()->hasAttr(attr::NoDeref) &&
@@ -14242,16 +14475,20 @@ static void emitBoundsSafetySinglePointerArithmeticError(Sema &S, Expr *Operand)
   Expr *declRef = nullptr;
   std::tie(decl, declRef) = shouldSuggestBoundsSafetyCountedBy(Operand);
 
-  if (!declRef) {
+  // A function name (`cos + n`) is not a pointer that could take the
+  // attribute.
+  if (!declRef || !declRef->getType()->isPointerType()) {
     // Didn't find a suitable a decl so emit error without suggesting the
     // attribute.
     S.Diag(Operand->getExprLoc(), diag::err_bounds_safety_single_pointer_arithmetic)
         << Operand << /* %2 */ 0 << Operand->getSourceRange();
+    if (S.getLangOpts().SafeC)
+      S.Diag(Operand->getExprLoc(), diag::note_safe_c_single_pointer)
+          << Operand;
     return;
   }
 
   // Emit error suggesting the attribute.
-  assert(declRef->getType()->isPointerType());
   auto qualifiedName = decl->getQualifiedNameAsString();
   S.Diag(Operand->getExprLoc(), diag::err_bounds_safety_single_pointer_arithmetic)
       << Operand << /* %2 */ 1 << qualifiedName << Operand->getSourceRange();
@@ -17520,11 +17757,116 @@ static void CheckIdentityFieldAssignment(Expr *LHSExpr, Expr *RHSExpr,
 }
 
 // C99 6.5.16.1
+/// Safe C: the automatic local whose storage \p E designates, through '.'
+/// and array indexing but never through a pointer; null otherwise.
+static const VarDecl *safeCLocalStorage(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenImpCasts();
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+      if (!OVE->getSourceExpr())
+        return nullptr;
+      E = OVE->getSourceExpr();
+    } else if (const auto *ME = dyn_cast<MemberExpr>(E)) {
+      if (ME->isArrow()) {
+        // a->f is local storage when a is a local array (decayed) or &local.
+        const Expr *B = ME->getBase()->IgnoreParenImpCasts();
+        if (const auto *UO = dyn_cast<UnaryOperator>(B);
+            UO && UO->getOpcode() == UO_AddrOf)
+          E = UO->getSubExpr();
+        else if (B->getType()->isArrayType())
+          E = B;
+        else
+          return nullptr;
+        continue;
+      }
+      E = ME->getBase();
+    } else if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(E)) {
+      const Expr *Base = ASE->getBase()->IgnoreParenImpCasts();
+      if (!Base->getType()->isArrayType())
+        return nullptr;
+      E = Base;
+    } else if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+      const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+      return VD && VD->hasLocalStorage() ? VD : nullptr;
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Safe C: the local whose address \p E is (&x, &x.f, or a local array that
+/// decays), or null.
+static const VarDecl *safeCAddressOfLocal(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenCasts();
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+      if (!OVE->getSourceExpr())
+        return nullptr;
+      E = OVE->getSourceExpr();
+    } else if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E)) {
+      E = MSE->getWrappedExpr();
+    } else if (const auto *PPE =
+                   dyn_cast<BoundsSafetyPointerPromotionExpr>(E)) {
+      E = PPE->getPointer();
+    } else {
+      break;
+    }
+  }
+  if (const auto *UO = dyn_cast<UnaryOperator>(E);
+      UO && UO->getOpcode() == UO_AddrOf)
+    return safeCLocalStorage(UO->getSubExpr());
+  if (E->getType()->isArrayType())
+    return safeCLocalStorage(E);
+  return nullptr;
+}
+
+/// Safe C: \p E is the address of a block-scope compound literal.
+static bool safeCAddressOfBlockLiteral(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParenCasts();
+    if (const auto *OVE = dyn_cast<OpaqueValueExpr>(E)) {
+      if (!OVE->getSourceExpr())
+        return false;
+      E = OVE->getSourceExpr();
+    } else if (const auto *MSE = dyn_cast<MaterializeSequenceExpr>(E)) {
+      E = MSE->getWrappedExpr();
+    } else if (const auto *PPE =
+                   dyn_cast<BoundsSafetyPointerPromotionExpr>(E)) {
+      E = PPE->getPointer();
+    } else {
+      break;
+    }
+  }
+  if (const auto *UO = dyn_cast<UnaryOperator>(E);
+      UO && UO->getOpcode() == UO_AddrOf)
+    E = UO->getSubExpr()->IgnoreParens();
+  else if (!E->getType()->isArrayType())
+    return false;
+  const auto *CLE = dyn_cast<CompoundLiteralExpr>(E);
+  return CLE && !CLE->isFileScope();
+}
+
 QualType Sema::CheckAssignmentOperands(Expr *LHSExpr, ExprResult &RHS,
                                        SourceLocation Loc,
                                        QualType CompoundType,
                                        BinaryOperatorKind Opc) {
   assert(!LHSExpr->hasPlaceholderType(BuiltinType::PseudoObject));
+
+  // Safe C: a local's address stored anywhere but in a local of this function
+  // (through a pointer, in a global or a static) outlives the local. Storing
+  // it in a local is fine: the lifetime analysis follows locals.
+  if (getLangOpts().SafeC && RHS.isUsable() && CompoundType.isNull() &&
+      !SourceMgr.isInSystemHeader(Loc))
+    if (const VarDecl *Local = safeCAddressOfLocal(RHS.get());
+        Local && !safeCLocalStorage(LHSExpr))
+      Diag(Loc, diag::warn_safe_c_stack_escape)
+          << Local << LHSExpr->getSourceRange() << RHS.get()->getSourceRange();
+  // A compound literal assigned by address lives only to the end of the
+  // block it is written in, which the pointer may outlive (an initializer
+  // ties it to the new variable instead, whose block is the same).
+  if (getLangOpts().SafeC && RHS.isUsable() && CompoundType.isNull() &&
+      !SourceMgr.isInSystemHeader(Loc) && safeCAddressOfBlockLiteral(RHS.get()))
+    SafeCDiag(RHS.get()->getBeginLoc(), "compound-literal-store");
 
   // Verify that LHS is a modifiable lvalue, and emit error if not.
   if (CheckForModifiableLvalue(LHSExpr, Loc, *this))
@@ -18404,6 +18746,11 @@ static QualType CheckIndirectionOperand(Sema &S, Expr *Op, ExprValueKind &VK,
   if (const PointerType *PT = OpTy->getAs<PointerType>())
   {
     Result = PT->getPointeeType();
+    // Safe C: like a Rust raw pointer, an __unsafe_indexable pointer may be
+    // held and passed in safe code, not dereferenced.
+    if (S.getLangOpts().SafeC && PT->isUnsafeIndexable())
+      S.Diag(OpLoc, diag::warn_safe_c_escape)
+          << "dereferencing an '__unsafe_indexable' pointer";
   }
   else if (const ObjCObjectPointerType *OPT =
              OpTy->getAs<ObjCObjectPointerType>())
@@ -20493,6 +20840,11 @@ ExprResult Sema::BuildVAArgExpr(SourceLocation BuiltinLoc,
   Expr *OrigExpr = E;
   VAArgExpr::VarArgKind VAKind = VAArgExpr::VA_Std;
 
+  // Safe C: nothing checks that the caller passed this many arguments, or
+  // arguments of this type.
+  if (getLangOpts().SafeC && !SourceMgr.isInSystemHeader(BuiltinLoc))
+    Diag(BuiltinLoc, diag::warn_safe_c_escape) << "'va_arg'";
+
   // CUDA device global function does not support varargs.
   if (getLangOpts().CUDA && getLangOpts().CUDAIsDevice) {
     if (const FunctionDecl *F = dyn_cast<FunctionDecl>(CurContext)) {
@@ -20918,13 +21270,16 @@ static void TryFixAssigningSingleOpaquePtrToImplicitIndexablePtr(
   // Walk through `AttributedType` to get to the underlying `PointerType`.
   const auto *DstPointerType = DstType->getAs<PointerType>();
   assert(DstPointerType->isIndexable() || DstPointerType->isBidiIndexable());
-  assert(SrcType->isSinglePointerType());
   (void)DstPointerType;
+  // A function designator ('void *p = calloc;') is no single pointer; it
+  // crashed here (blind thread round 14).
+  if (!SrcType->isSinglePointerType())
+    return;
 
   // Check if source is a pointer to an opaque type.
   // Walk through `AttributedType` to get to the underlying `PointerType`.
   const auto *SrcPointerType = SrcType->getAs<PointerType>();
-  if (!SrcPointerType->getPointeeType()->isIncompleteType())
+  if (!SrcPointerType || !SrcPointerType->getPointeeType()->isIncompleteType())
     return;
 
   if (auto *AssignedVar = dyn_cast<VarDecl>(Assignee)) {
@@ -21121,20 +21476,32 @@ void Sema::TryFixAssigningBidiIndexableExprToNullTerminated(Expr *SrcExpr,
   if (!SrcType->isPointerTypeWithBounds() && !SrcType->isConstantArrayType())
     return;
 
-  auto FixIt = FixItHint::CreateInsertion(SrcExpr->getBeginLoc(), "__unsafe_null_terminated_from_indexable(");
+  // Safe C rejects the __unsafe_ builtin outside __unsafe, so do not suggest
+  // it.
+  if (getLangOpts().SafeC)
+    return;
+
+  // Insert around the expression as written in the file: when it starts or
+  // ends inside a macro expansion (`buf + 1 KB`), offsets from the macro
+  // location are invalid and crashed the fix-it merger.
+  CharSourceRange Range =
+      getSourceManager().getExpansionRange(SrcExpr->getSourceRange());
+  SourceLocation Begin = Range.getBegin();
+  SourceLocation End = Lexer::getLocForEndOfToken(
+      Range.getEnd(), 0, getSourceManager(), LangOpts);
+  if (Begin.isInvalid() || End.isInvalid())
+    return;
+
+  auto FixIt = FixItHint::CreateInsertion(Begin, "__unsafe_null_terminated_from_indexable(");
   if (FixIt.isNull())
     return;
 
-  unsigned TkLen = Lexer::MeasureTokenLength(SrcExpr->getEndLoc(),
-                                             getSourceManager(), LangOpts);
   {
     auto FixitDiag =
         Diag(SrcExpr->getBeginLoc(),
              diag::note_fixit_unsafe_null_terminated_from_indexable);
     FixitDiag << FixIt;
-
-    FixitDiag << FixItHint::CreateInsertion(SrcExpr->getEndLoc()
-                                            .getLocWithOffset(TkLen), ")");
+    FixitDiag << FixItHint::CreateInsertion(End, ")");
   }
 
   {
@@ -21142,8 +21509,8 @@ void Sema::TryFixAssigningBidiIndexableExprToNullTerminated(Expr *SrcExpr,
         Diag(SrcExpr->getBeginLoc(),
              diag::note_fixit_unsafe_null_terminated_from_indexable_ptr);
     FixitDiag << FixIt;
-    FixitDiag << FixItHint::CreateInsertion(SrcExpr->getEndLoc().getLocWithOffset(TkLen),
-                                            ", <# pointer to null terminator #>)");
+    FixitDiag << FixItHint::CreateInsertion(
+        End, ", <# pointer to null terminator #>)");
   }
 
   // FIXME: rdar://122434039
@@ -21168,14 +21535,16 @@ void Sema::TryFixAssigningNullTerminatedToBidiIndexableExpr(Expr *SrcExpr,
                            int SelectFixitNote) {
     assert(Code.ends_with("("));
     auto FixitDiag = Diag(SrcExpr->getBeginLoc(), DiagID) << SelectFixitNote;
-    auto FixIt = FixItHint::CreateInsertion(SrcExpr->getBeginLoc(), Code);
-    if (FixIt.isNull())
+    // Around the expression as written in the file (see above).
+    CharSourceRange Range =
+        getSourceManager().getExpansionRange(SrcExpr->getSourceRange());
+    SourceLocation End = Lexer::getLocForEndOfToken(
+        Range.getEnd(), 0, getSourceManager(), LangOpts);
+    auto FixIt = FixItHint::CreateInsertion(Range.getBegin(), Code);
+    if (FixIt.isNull() || End.isInvalid())
       return;
     FixitDiag << FixIt;
-    unsigned TkLen = Lexer::MeasureTokenLength(SrcExpr->getEndLoc(),
-                                               getSourceManager(), LangOpts);
-    FixitDiag << FixItHint::CreateInsertion(
-        SrcExpr->getEndLoc().getLocWithOffset(TkLen), ")");
+    FixitDiag << FixItHint::CreateInsertion(End, ")");
   };
   EmitFixitDiag("__null_terminated_to_indexable(",
                 diag::note_fixit_null_terminated_to_indexable, 0);
@@ -22008,6 +22377,20 @@ bool Sema::DiagnoseAssignmentResult(AssignConvertType ConvTy,
   if (MayHaveFunctionDiff)
     HandleFunctionTypeMismatch(FDiag, SecondType, FirstType);
 
+  // Safe C: '&x' for a local wide pointer passed where a plain one is stored
+  // ('av_frame_free(&f)'). The cast the error above suggests would let x
+  // hold the wrong bounds; the fix is to declare x '__single'.
+  if (getLangOpts().SafeC &&
+      DiagKind == diag::err_nested_bounds_safety_pointer_attribute_mismatch &&
+      BoundsSafetyIncompatNestedPtrLocalVarToFix &&
+      !BoundsSafetyIncompatNestedPtrFixIt.isNull()) {
+    SafeCDiag(Loc, "address-of-wide-local")
+        << BoundsSafetyIncompatNestedPtrLocalVarToFix->getDeclName()
+        << BoundsSafetyIncompatNestedPtrFixIt;
+    if (Complained)
+      *Complained = true;
+    return isInvalid;
+  }
   Diag(Loc, FDiag);
   if ((DiagKind == diag::warn_incompatible_qualified_id ||
        DiagKind == diag::err_incompatible_qualified_id) &&
@@ -22114,6 +22497,35 @@ bool Sema::DiagnoseAssignmentResult(AssignConvertType ConvTy,
   if (Action == AssignmentAction::Returning &&
       ConvTy == AssignConvertType::IncompatiblePointer)
     ObjC().EmitRelatedResultTypeNoteForReturn(DstType);
+
+  // Safe C: `&local` passed where the callee stores a pointer of another
+  // kind (strtol's end pointer, pthread_create's thread): a local pointer
+  // carries bounds by default, so say which type to declare it with.
+  if (getLangOpts().SafeC && Action == AssignmentAction::Passing && SrcExpr)
+    if (const auto *UO = dyn_cast<UnaryOperator>(SrcExpr->IgnoreParenImpCasts());
+        UO && UO->getOpcode() == UO_AddrOf)
+      if (const auto *DRE =
+              dyn_cast<DeclRefExpr>(UO->getSubExpr()->IgnoreParenImpCasts()))
+        if (const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+            VD && VD->isLocalVarDecl() && VD->getType()->isPointerType())
+          if (const auto *DPT = DstType->getAs<PointerType>();
+              DPT && DPT->getPointeeType()->isPointerType()) {
+            // The local as written (its typedef kept), plus the one keyword
+            // that makes it the kind the callee stores.
+            QualType Want = DPT->getPointeeType();
+            const char *Kind = "__single";
+            if (const auto *VT = Want->getAs<ValueTerminatedType>())
+              if (VT->getTerminatorValue(Context).isZero())
+                Kind = "__null_terminated";
+            std::string Written =
+                VD->getTypeSourceInfo()
+                    ? VD->getTypeSourceInfo()->getType().getAsString(
+                          getPrintingPolicy())
+                    : VD->getType().getAsString(getPrintingPolicy());
+            SafeCDiag(VD->getLocation(), "outparam-local-type")
+                << VD << (Written + (Written.back() == '*' ? "" : " ") + Kind +
+                          " " + VD->getName().str());
+          }
 
   if (Complained)
     *Complained = true;
@@ -26344,9 +26756,18 @@ ExprResult Sema::CreateRecoveryExpr(SourceLocation Begin, SourceLocation End,
 }
 
 /* TO_UPSTREAM(BoundsSafety) ON*/
+/// Safe C: Apple's __unsafe_ forms make up bounds or a terminator the
+/// compiler cannot check, so they belong in code marked __unsafe.
+static void diagnoseSafeCUnsafeBuiltin(Sema &S, SourceLocation Loc,
+                                       StringRef Name) {
+  if (S.getLangOpts().SafeC && !S.SourceMgr.isInSystemHeader(Loc))
+    S.Diag(Loc, diag::warn_safe_c_escape) << ("'" + Name + "'").str();
+}
+
 ExprResult Sema::ActOnForgeBidiIndexable(SourceLocation KWLoc,
                                          Expr *Addr, Expr *Size,
                                          SourceLocation RParenLoc) {
+  diagnoseSafeCUnsafeBuiltin(*this, KWLoc, "__unsafe_forge_bidi_indexable");
   BoundsSafetyPointerAttributes Att;
   Att.setBidiIndexable();
   QualType ResultType = Context.getPointerType(Context.VoidTy, Att);
@@ -26355,6 +26776,7 @@ ExprResult Sema::ActOnForgeBidiIndexable(SourceLocation KWLoc,
 
 ExprResult Sema::ActOnForgeSingle(SourceLocation KWLoc, Expr *Addr,
                                   SourceLocation RParenLoc) {
+  diagnoseSafeCUnsafeBuiltin(*this, KWLoc, "__unsafe_forge_single");
   QualType ResultType;
   if (getLangOpts().isBoundsSafetyAttributeOnlyMode()) {
     ResultType = Context.getAttributedType(attr::PtrSingle, Context.VoidPtrTy,
@@ -26367,6 +26789,7 @@ ExprResult Sema::ActOnForgeSingle(SourceLocation KWLoc, Expr *Addr,
 
 ExprResult Sema::ActOnForgeTerminatedBy(SourceLocation KWLoc, Expr *Addr,
                                         Expr *Term, SourceLocation RParenLoc) {
+  diagnoseSafeCUnsafeBuiltin(*this, KWLoc, "__unsafe_forge_terminated_by");
   BoundsSafetyPointerAttributes Att;
   if (!getLangOpts().isBoundsSafetyAttributeOnlyMode())
     Att.setSingle();
@@ -26395,6 +26818,11 @@ ExprResult Sema::ActOnBoundsSafetyCall(ExprResult Call) {
   if (!ContainsBoundsAttributedType::check(FT)) {
     auto *FDecl = CallE->getDirectCallee();
     if (!FDecl || !FDecl->getAttr<AllocSizeAttr>())
+      return CallE;
+    // A call without a prototype (a K&R definition) has no parameter list to
+    // take the size from; it gets no bounds (Safe C blind round 9: an
+    // alloc_size index into the missing arguments asserted).
+    if (!FT->getAs<FunctionProtoType>())
       return CallE;
   }
 
@@ -27233,6 +27661,13 @@ ExprResult Sema::ActOnUnsafeTerminatedByToIndexable(Expr *PointerExpr,
                                                     Expr *TerminatorExpr,
                                                     SourceLocation BuiltinLoc,
                                                     SourceLocation RParenLoc) {
+  // A view that includes the terminator lets a write erase it, and every
+  // other pointer to the string would then scan past the end. Read-only views
+  // cannot.
+  if (!PointerExpr->getType()->isPointerType() ||
+      !PointerExpr->getType()->getPointeeType().isConstQualified())
+    diagnoseSafeCUnsafeBuiltin(*this, BuiltinLoc,
+                               "__unsafe_terminated_by_to_indexable");
   return BuildTerminatedByToIndexableExpr(PointerExpr, TerminatorExpr,
                                           /*IncludeTerminator=*/true,
                                           BuiltinLoc, RParenLoc);
@@ -27327,6 +27762,10 @@ ExprResult Sema::BuildTerminatedByFromIndexableExpr(
 ExprResult Sema::ActOnUnsafeTerminatedByFromIndexable(
     Expr *TerminatorExpr, Expr *PointerExpr, Expr *PointerToTerminatorExpr,
     SourceLocation BuiltinLoc, SourceLocation RParenLoc) {
+  // The result keeps no bounds: if the buffer's terminator is later
+  // overwritten, a scan through it runs past the buffer.
+  diagnoseSafeCUnsafeBuiltin(*this, BuiltinLoc,
+                             "__unsafe_terminated_by_from_indexable");
   return BuildTerminatedByFromIndexableExpr(TerminatorExpr, PointerExpr,
                                             PointerToTerminatorExpr, BuiltinLoc,
                                             RParenLoc);

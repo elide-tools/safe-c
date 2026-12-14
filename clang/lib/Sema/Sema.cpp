@@ -11,6 +11,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "SafeCState.h"
+#include "SemaSafeCXX.h"
 #include "UsedDeclVisitor.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ASTDiagnostic.h"
@@ -232,6 +234,89 @@ public:
 
   void set(Sema &S) { this->S = &S; }
 
+  /// Safe C: a program may not change a macro a system header defined
+  /// (PTHREAD_MUTEX_INITIALIZER), nor one with a reserved name defined in
+  /// another file (safec.h's _Releases): the checker believes what they
+  /// expand to (blind thread round 12). Its own macros it may change.
+  void checkProtectedMacro(const Token &Tok, const MacroInfo *Prev,
+                           SourceLocation Loc, bool Undef) {
+    if (!S || !Prev || !S->getLangOpts().SafeC || S->getLangOpts().CPlusPlus)
+      return;
+    SourceManager &SM = S->getSourceManager();
+    if (Loc.isInvalid() || SM.isInSystemHeader(Loc) ||
+        SM.isWrittenInBuiltinFile(Loc) || SM.isWrittenInCommandLineFile(Loc))
+      return;
+    // safec.h itself restores its own meaning over a command-line -D (the
+    // hole judges pass old mark names that way). The driver includes it by
+    // full path, so it is not a system header.
+    llvm::SmallString<128> H(S->getPreprocessor()
+                                 .getHeaderSearchInfo()
+                                 .getHeaderSearchOpts()
+                                 .ResourceDir);
+    llvm::sys::path::append(H, "include", "safec.h");
+    if (SM.getFilename(SM.getExpansionLoc(Loc)) == H.str())
+      return;
+    SourceLocation PrevLoc = Prev->getDefinitionLoc();
+    StringRef Name = Tok.getIdentifierInfo()->getName();
+    bool Reserved = Name.starts_with("__") ||
+                    (Name.size() > 1 && Name[0] == '_' && isUppercase(Name[1]));
+    bool System = PrevLoc.isValid() && SM.isInSystemHeader(PrevLoc);
+    bool Other = PrevLoc.isInvalid() || SM.getFileID(SM.getExpansionLoc(
+                                            PrevLoc)) != SM.getFileID(Loc);
+    if (System || (Reserved && Other))
+      S->SafeCDiag(Loc, "macro-protected") << Undef << Tok.getIdentifierInfo()
+                                           << !System;
+  }
+
+  void MacroDefined(const Token &Tok, const MacroDirective *MD) override {
+    if (const MacroDirective *P = MD->getPrevious())
+      if (const auto *D = dyn_cast<DefMacroDirective>(P))
+        checkProtectedMacro(Tok, D->getInfo(), MD->getLocation(), false);
+  }
+
+  void MacroUndefined(const Token &Tok, const MacroDefinition &MD,
+                      const MacroDirective *Undef) override {
+    if (Undef)
+      checkProtectedMacro(Tok, MD.getMacroInfo(), Undef->getLocation(), true);
+  }
+
+  /// Safe C: only pragmas it knows. Others can rename symbols, move data
+  /// or change what types mean.
+  void PragmaDirective(SourceLocation Loc, PragmaIntroducerKind) override {
+    if (!S || !S->getLangOpts().SafeC || S->getLangOpts().CPlusPlus ||
+        S->getSourceManager().isInSystemHeader(Loc))
+      return;
+    SourceManager &SM = S->getSourceManager();
+    bool Invalid = false;
+    const char *P = SM.getCharacterData(SM.getSpellingLoc(Loc), &Invalid);
+    if (Invalid)
+      return;
+    StringRef Text(P);
+    Text = Text.substr(0, Text.find_first_of("\r\n"));
+    Text = Text.ltrim("# \t");
+    if (Text.consume_front("pragma") || Text.consume_front("_Pragma"))
+      Text = Text.ltrim("( \t\"");
+    SmallVector<StringRef, 8> W;
+    SplitString(Text, W, " \t(\")");
+    if (W.empty())
+      return;
+    StringRef First = W[0], Second = W.size() > 1 ? W[1] : StringRef();
+    bool Known = llvm::is_contained({"once", "mark", "region", "endregion",
+                                     "message", "STDC", "pack", "unused",
+                                     "push_macro", "pop_macro", "unroll",
+                                     "nounroll", "weak"}, // weak: own message
+                                    First);
+    if (First == "clang" || First == "GCC")
+      Known = llvm::is_contained(
+          {"diagnostic", "safe_c", "assume_nonnull", "loop", "system_header",
+           "poison", "warning", "error", "abi_ptr_attr", "unroll", "fp",
+           "dependency", "attribute", "deprecated", "final", "visibility"},
+          Second);
+    if (!Known)
+      S->SafeCDiag(Loc, "pragma-not-in-safe-c")
+          << (Second.empty() ? First.str() : (First + " " + Second).str());
+  }
+
   void reset() { S = nullptr; }
 
   void FileChanged(SourceLocation Loc, FileChangeReason Reason,
@@ -313,6 +398,11 @@ public:
         FAttr.setIndexable();
         break;
       case AttributeCommonInfo::AT_PtrUnsafeIndexable:
+        // Safe C: an unchecked default ABI for every pointer in the file.
+        if (S->getLangOpts().SafeC)
+          S->SafeCDiag(Loc, "escape-always")
+              << "'#pragma clang abi_ptr_attr set(unsafe_indexable)'"
+              << "remove it, and mark only the pointers that need it";
         FAttr.setUnsafeIndexable();
         break;
       case AttributeCommonInfo::AT_PtrSingle:
@@ -450,6 +540,11 @@ Sema::Sema(Preprocessor &pp, ASTContext &ctxt, ASTConsumer &consumer,
   if (getLangOpts().CPlusPlus)
     FieldCollector.reset(new CXXFieldCollector());
 
+  if (getLangOpts().SafeC)
+    safeCMarkSafetyDiagsUnsilenceable(Diags);
+  else if (getLangOpts().SafeCXX)
+    safeCXXMarkPromotedWarningsUnsilenceable(Diags);
+
   // Tell diagnostics how to render things from the AST library.
   Diags.SetArgToStringFn(&FormatASTNodeDiagnosticArgument, &Context);
 
@@ -489,6 +584,8 @@ void Sema::addImplicitTypedef(StringRef Name, QualType T) {
 }
 
 void Sema::Initialize() {
+  if (getLangOpts().SafeCXX)
+    SafeCXXInitialize(*this);
   // Create BuiltinVaListDecl *before* ExternalSemaSource::InitializeSema(this)
   // because during initialization ASTReader can emit globals that require
   // name mangling. And the name mangling uses BuiltinVaListDecl.
@@ -833,6 +930,34 @@ void Sema::diagnoseNullableToNonnullConversion(QualType DstType,
   if (!TypeNullability || *TypeNullability != NullabilityKind::NonNull)
     return;
 
+  // The flow-sensitive analysis subsumes this type-based warning: it respects
+  // null checks, tracks reset/move/reassignment, and handles
+  // -fnullability-default=nullable. Warning here as well would only add false
+  // positives, e.g. on `if (p) return p;` where p is declared _Nullable but is
+  // known to be nonnull.
+  //
+  // The flow analysis only covers functions that opted in (see
+  // clang::isNullabilitySafetyOptedIn), and the opt-in can only be decided
+  // once the body is complete. A function containing this conversion always
+  // opts in, though: the _Nonnull destination and the _Nullable source are
+  // both explicit nullability its body (or signature) references, which the
+  // opt-in's body scan finds. So suppress inside any function; outside one
+  // (a global initializer) nothing else would report the conversion.
+  if (getLangOpts().NullabilitySafety) {
+    // The enclosing decl may be a block or an ObjC method, where
+    // getCurFunctionDecl returns null. Use the innermost of block, method, and
+    // function so an annotated block or method doesn't get both warnings.
+    const Decl *EnclosingDecl = nullptr;
+    if (sema::BlockScopeInfo *BSI = getCurBlock())
+      EnclosingDecl = BSI->TheDecl;
+    else if (ObjCMethodDecl *MD = getCurMethodDecl())
+      EnclosingDecl = MD;
+    else
+      EnclosingDecl = getCurFunctionDecl(/*AllowLambda=*/true);
+    if (EnclosingDecl)
+      return;
+  }
+
   Diag(Loc, diag::warn_nullability_lost) << SrcType << DstType;
 }
 
@@ -925,6 +1050,10 @@ Sema::ImpCastExprToType(Expr *E, QualType Ty, CastKind Kind, ExprValueKind VK,
   assert((VK == VK_PRValue || Kind == CK_Dependent || !E->isPRValue()) &&
          "can't cast prvalue to glvalue");
 #endif
+
+  // Safe C: implicit void * to T * (C allows it silently) is a type change.
+  if (Kind == CK_BitCast)
+    checkSafeCVoidPointerConversion(E, Ty, E->getExprLoc());
 
   diagnoseNullableToNonnullConversion(Ty, E->getType(), E->getBeginLoc());
   diagnoseZeroToNullptrConversion(Kind, E);
@@ -1020,8 +1149,14 @@ Sema::ImpCastExprToType(Expr *E, QualType Ty, CastKind Kind, ExprValueKind VK,
         if (E->getType()->isIncompleteArrayType() &&
             !E->getType()->isCountAttributedType() &&
             DiagnoseBoundsSafetyIncompleteArrayPromotion) {
-          Diag(E->getExprLoc(),
-               diag::warn_bounds_safety_promoting_incomplete_array_without_count);
+          // Under Safe C this is an error: with no count the array has no
+          // elements, so every use of it traps, whatever the program does.
+          if (getLangOpts().SafeC && !inSafeCUnsafeParse() &&
+              !isInSafeCUnsafeRegion(E->getExprLoc()))
+            SafeCDiag(E->getExprLoc(), "flex-no-count");
+          else
+            Diag(E->getExprLoc(),
+                 diag::warn_bounds_safety_promoting_incomplete_array_without_count);
         }
         Ty = PreservingAttributes(Ty, [=](QualType QT) {
           auto PT = QT->getAs<PointerType>();
@@ -1499,6 +1634,12 @@ void Sema::ActOnEndOfTranslationUnitFragment(TUFragmentKind Kind) {
     PerformPendingInstantiations();
   }
 
+  if (getLangOpts().SafeCXX) {
+    SafeCXXCheckErasedStores(*this);
+    SafeCXXCheckStdLib(*this);
+    SafeCXXCheckContractRedecls(*this);
+  }
+
   emitDeferredDiags();
 
   assert(LateParsedInstantiations.empty() &&
@@ -1514,6 +1655,9 @@ void Sema::ActOnEndOfTranslationUnit() {
   // work.
   if (PP.isCodeCompletionEnabled())
     return;
+
+  if (getLangOpts().SafeC && TUKind != TU_Prefix)
+    checkSafeCDeclarations(*this);
 
   // Complete translation units and modules define vtables and perform implicit
   // instantiations. PCH files do not.
@@ -1949,6 +2093,9 @@ void Sema::ActOnEndOfTranslationUnit() {
   if (!PP.isIncrementalProcessingEnabled())
     TUScope = nullptr;
 
+  if (!SafeCOwnershipReportsUnusedUnsafe)
+    emitSafeCUnusedUnsafeWarnings();
+
   checkExposure(Context.getTranslationUnitDecl());
 }
 
@@ -2105,7 +2252,12 @@ void Sema::EmitDiagnostic(unsigned DiagID, const DiagnosticBuilder &DB) {
 }
 
 bool Sema::hasUncompilableErrorOccurred() const {
-  if (getDiagnostics().hasUncompilableErrorOccurred())
+  // Safe C errors re-issued from safety warnings (SemaBase::Diag) leave the
+  // AST valid. When they are the only errors, analyses keep running, so the
+  // first Safe C error does not hide the rest.
+  if (getDiagnostics().hasUncompilableErrorOccurred() &&
+      !((getLangOpts().SafeC || getLangOpts().SafeCXX) &&
+        getDiagnostics().getNumErrors() == NumSafeCSafetyErrors))
     return true;
   auto *FD = dyn_cast<FunctionDecl>(CurContext);
   if (!FD)

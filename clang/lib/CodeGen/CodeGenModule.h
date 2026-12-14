@@ -1388,6 +1388,15 @@ public:
   /// Add a global to a list to be added to the llvm.compiler.used metadata.
   void addCompilerUsedGlobal(llvm::GlobalValue *GV);
 
+  /// Safe C: link-time type agreement for external symbols (see the
+  /// definition).
+  void emitSafeCTypeSignatures();
+  void emitSafeCXXLinkMarkers();
+
+  /// Safe C: __safec_panic_at, which every failed run-time check calls
+  /// (defined in CGExpr.cpp).
+  llvm::Function *getSafeCPanicAt();
+
   /// Add a global to a list to be added to the llvm.compiler.used metadata.
   void addUsedOrCompilerUsedGlobal(llvm::GlobalValue *GV);
 
