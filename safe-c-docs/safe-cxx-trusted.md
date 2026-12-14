@@ -32,7 +32,7 @@ uses it as an opaque view of everything it was built from. The rules below are n
 **What is a trusted class**
 
 - T1. A class whose first declaration says `__unsafe`; a class nested in one; and a class made from an `__unsafe`
-  class template. An explicit specialization of an `__unsafe` template is checked unless it says `__unsafe` itself.
+  class template. An explicit specialization of an `__unsafe` template is checked unless it is marked `__unsafe` itself.
   `__unsafe` written only on a later declaration is an error. Lambdas and `std` classes are never trusted.
 - T2. Its fields may be raw pointers (owning or not), references, views, iterators, `mutable`, or union members.
   Only these declarations are let through: no code is unchecked because of them.
@@ -90,7 +90,7 @@ uses it as an opaque view of everything it was built from. The rules below are n
   is refused, as it is for the standard algorithms. A standard owner taken by value (`std::string`,
   `std::vector`, `std::optional`, `std::unique_ptr`) does not count: what its accessors return is its own storage,
   which dies with the parameter, so keeping it breaks T6 (a) as `p_ = s.data()` does.
-  A result of `std::for_each` (the callable it hands back) or of a fold (`accumulate`, `reduce`, `transform_reduce`,
+  A result of `std::for_each` (the callable it returns) or of a fold (`accumulate`, `reduce`, `transform_reduce`,
   `inner_product`, `ranges::fold_left` and the like) that holds an object of the class is refused: the callable or
   operation may have kept a borrow of an element there. Keep the state in a variable a lambda captures by reference.
 - T10. A non-const call ends borrows into the object and into what it borrows. A const call ends nothing.

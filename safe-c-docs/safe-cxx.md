@@ -129,4 +129,4 @@ For a hole: the smallest program that the checker accepts and that ASan, UBSan o
 `clang++`. Running `judge.sh hole.cpp` checks both halves.
 
 For a false positive: the smallest program, the error text, and why it is safe. Say what you had to write instead. A
-false positive with an easy rewrite counts as a style cost; one that forces `__unsafe` matters most.
+false positive with an easy rewrite is a minor annoyance; one that forces `__unsafe` matters most.

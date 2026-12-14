@@ -41,7 +41,6 @@ class MCObjectStreamer;
 class MCSection;
 class MCStreamer;
 class MCSymbol;
-class raw_ostream;
 class SourceMgr;
 
 namespace mcdwarf {
@@ -226,6 +225,9 @@ public:
   // registers. To only be used for CasFriendly debug info.
   bool IsEndOfFunction;
   // END MCCAS
+
+  // The subsection that Label belongs to, used to emit entries in layout order.
+  unsigned Subsection = 0;
 
   // Override the label with the given EndLabel.
   void setEndLabel(MCSymbol *EndLabel) {

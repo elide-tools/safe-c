@@ -330,13 +330,8 @@ static bool isStringLiteralArray(const Expr *E) {
   return Init && isa<StringLiteral>(Init->IgnoreParenImpCasts());
 }
 
-// std::source_location's names point at strings the compiler emitted for
-// the whole program run.
 static bool isSourceLocationName(const CXXMemberCallExpr *MC) {
-  const CXXMethodDecl *MD = MC->getMethodDecl();
-  return MD && MD->getIdentifier() &&
-         (MD->getName() == "file_name" || MD->getName() == "function_name") &&
-         stdRecordName(MD->getParent()) == "source_location";
+  return lifetimes::isSourceLocationStaticName(MC->getMethodDecl());
 }
 
 // C strings the function being checked holds in locals, found by BanVisitor
@@ -4304,9 +4299,32 @@ public:
           "write for (const auto &e : std::filesystem::directory_iterator(dir))");
   }
 
+  // vector<jthread>::emplace_back(f), make_unique<jthread>(f), safe::join:
+  // the thread is built inside the library, so its arguments are checked
+  // here. Any callee, not only std: a trusted header's template that names
+  // jthread among its template arguments says it builds a thread this way.
+  void checkThreadPackArgs(const FunctionDecl *FD, ArrayRef<const Expr *> Args,
+                           unsigned Shift) {
+    const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
+    if (!Pattern || !mentionsJThread(FD) ||
+        llvm::none_of(Pattern->parameters(), [](const ParmVarDecl *P) {
+          return P->isParameterPack();
+        }))
+      return;
+    for (unsigned I = Shift; I < Args.size(); ++I) {
+      QualType T = Args[I]->getType().getNonReferenceType();
+      if (!T->isFunctionType() && !isSendType(T.getUnqualifiedType()))
+        ban(S, Args[I]->getBeginLoc(),
+            "a thread given something it does not own",
+            "capture by value only owned data (move it in); share "
+            "std::shared_ptr<const T>, an atomic or a monitor class");
+    }
+  }
+
   void checkArgs(const FunctionDecl *FD, ArrayRef<const Expr *> Args,
                  unsigned Shift, SourceLocation Loc) {
     checkDirectoryIteratorUse(FD, Args, Loc);
+    checkThreadPackArgs(FD, Args, Shift);
     checkFixedFormCall(FD, Args, Loc);
     if (isInStd(FD))
       checkLibraryPointerArgs(FD, Args, Shift);
@@ -4475,19 +4493,6 @@ public:
         }
     }
     const FunctionDecl *Pattern = FD->getTemplateInstantiationPattern();
-    // vector<jthread>::emplace_back(f), make_unique<jthread>(f): the thread
-    // is built inside the library, so its arguments are checked here.
-    if (Pattern && mentionsJThread(FD) &&
-        llvm::any_of(Pattern->parameters(),
-                     [](const ParmVarDecl *P) { return P->isParameterPack(); }))
-      for (unsigned I = Shift; I < Args.size(); ++I) {
-        QualType T = Args[I]->getType().getNonReferenceType();
-        if (!T->isFunctionType() && !isSendType(T.getUnqualifiedType()))
-          ban(S, Args[I]->getBeginLoc(),
-              "a thread given something it does not own",
-              "capture by value only owned data (move it in); share "
-              "std::shared_ptr<const T>, an atomic or a monitor class");
-      }
     // emplace_back, make_unique, optional(in_place, ...): the library
     // forwards a pack to a constructor the rules here never see, so a pointer
     // and a length, or two iterators, would build from anything.
@@ -5573,21 +5578,20 @@ class NullChecker {
             set(St, *I, classify(OC->getArg(1), St));
           else if ((OC->getOperator() == OO_Star ||
                     OC->getOperator() == OO_Arrow) &&
-                   St[*I] && Report && Reported.insert(Vars[*I]).second)
-        {
-          std::string N = Vars[*I]->getName().str();
-          std::string Hint =
-              isExpected(Vars[*I])
-                  ? "check it first (if (" + N + ")), or use " + N +
-                        ".value(), which throws on an error"
-                  : "check it first (if (" + N + ")), or give it a value";
-          ban(S, OC->getBeginLoc(),
-              ("dereferencing '" + N +
-               (isExpected(Vars[*I]) ? "', which may hold an error here"
-                                     : "', which may be null here"))
-                  .c_str(),
-              Hint.c_str());
-        }
+                   St[*I] && Report && Reported.insert(Vars[*I]).second) {
+            std::string N = Vars[*I]->getName().str();
+            std::string Hint =
+                isExpected(Vars[*I])
+                    ? "check it first (if (" + N + ")), or use " + N +
+                          ".value(), which throws on an error"
+                    : "check it first (if (" + N + ")), or give it a value";
+            ban(S, OC->getBeginLoc(),
+                ("dereferencing '" + N +
+                 (isExpected(Vars[*I]) ? "', which may hold an error here"
+                                       : "', which may be null here"))
+                    .c_str(),
+                Hint.c_str());
+          }
         }
       // A callee taking std::unique_ptr<T> _Nullable & may empty it.
       if (isa<CallExpr, CXXConstructExpr>(St0)) {
@@ -7406,6 +7410,12 @@ public:
         break;
     }
   }
+  bool TraverseAttributedStmt(AttributedStmt *AS) {
+    for (const Attr *A : AS->getAttrs())
+      if (isSuppressed(A))
+        return true;
+    return RecursiveASTVisitor::TraverseAttributedStmt(AS);
+  }
   bool VisitCXXConstructExpr(CXXConstructExpr *CE) {
     StringRef L = stdRecordName(CE->getType());
     if (L == "scoped_lock" || L == "lock_guard" || L == "unique_lock")
@@ -7517,12 +7527,17 @@ static bool swapPlacesMayAlias(ASTContext &Ctx, const FunctionDecl *FD) {
 
 void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
                                  AnalysisDeclContext &AC) {
-  if (!isTrusted(S, D->getLocation()))
+  // The lock rules are body rules: an __unsafe body is not checked for them.
+  if (!isTrusted(S, D->getLocation()) && !isSuppressed(D))
     if (const auto *FD = dyn_cast<FunctionDecl>(D); FD && FD->hasBody()) {
       const auto *MD = dyn_cast<CXXMethodDecl>(FD);
+      // A method of an __unsafe class that opens with a lock on its own
+      // mutex may wait right after it, as a monitor's method may.
       bool Locked = MD && MD->isInstance() && !isa<CXXConstructorDecl>(MD) &&
                     !isa<CXXDestructorDecl>(MD) &&
-                    isMonitorClass(MD->getParent()) && locksFirst(MD);
+                    (isMonitorClass(MD->getParent()) ||
+                     isTrustedClass(MD->getParent())) &&
+                    locksFirst(MD);
       MonitorAccessVisitor(S, Locked, FD->getBody())
           .TraverseStmt(const_cast<Stmt *>(FD->getBody()));
       if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(FD))
@@ -7565,8 +7580,9 @@ void clang::SafeCXXCheckFunction(Sema &S, const Decl *D,
           "a monitor method that returns a borrow or a shared object",
           "the borrow would outlive the lock; return an owned copy");
     // A method that names no field (it only calls methods, which lock
-    // themselves, or computes from its parameters) needs no lock.
-    if (!locksFirst(MD) && namesOwnField(MD))
+    // themselves, or computes from its parameters) needs no lock. Whether the
+    // body locks is the body's business, which __unsafe vouches for.
+    if (!Unsafe && !locksFirst(MD) && namesOwnField(MD))
       ban(S, MD->getLocation(), "a monitor method that does not lock first",
           "begin it with std::scoped_lock g(m_); on the monitor's mutex");
   }
@@ -8321,8 +8337,16 @@ void clang::SafeCXXCheckErasedStores(Sema &S) {
         // and runs the deleter when the last owner lets go.
         bool Shared = Name == "shared_ptr";
         bool Bad = false;
+        // A lambda written in an __unsafe body, stored right there: that
+        // body is not checked. Stored anywhere else, the call's own check
+        // in that checked body (checkErasedStore) or this one, at a point in
+        // the library, still refuses it.
+        bool InUserCode = !isTrusted(S, Spec->getPointOfInstantiation());
         allTypeArgs(Shared ? TA->asArray() : TA->asArray().take_front(), [&](QualType T) {
           T = T.getNonReferenceType();
+          const auto *L = T->getAsCXXRecordDecl();
+          if (InUserCode && L && L->isLambda() && isSuppressed(L))
+            return true;
           Bad |= stdRecordName(T) != Name && !(Shared && T->isPointerType()) &&
                  containsBorrow(T);
           return true;

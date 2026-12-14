@@ -12,10 +12,10 @@ int *_Nullable __bidi_indexable take(void) { return _Take(next()->data); }
 // CHECK: [[C:%.*]] = call ptr @next()
 // CHECK-NOT: @next
 // CHECK-NOT: annotation
-// CHECK: [[DATA:%.*]] = getelementptr inbounds nuw %struct.counted, ptr [[C]], i32 0, i32 0
+// CHECK: [[DATA:%.*]] = getelementptr inbounds nuw i8, ptr [[C]], i64 0
 // CHECK: [[V:%.*]] = load ptr, ptr [[DATA]]
 // CHECK: store ptr null, ptr [[DATA]]
-// CHECK: [[N:%.*]] = getelementptr inbounds nuw %struct.counted, ptr {{.*}}, i32 0, i32 1
+// CHECK: [[N:%.*]] = getelementptr inbounds nuw i8, ptr {{.*}}, i64 8
 // CHECK: load i64, ptr [[N]]
 // CHECK-NOT: store i64 0
 // CHECK: ret void

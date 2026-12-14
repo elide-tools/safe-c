@@ -879,6 +879,7 @@ cc_library(
     name = "config",
     hdrs = [
         "include/clang/Basic/Version.inc",
+        "include/clang/Config/clang-config.h",
         "include/clang/Config/config.h",
     ],
     defines = select({
@@ -2276,6 +2277,15 @@ cc_library(
     ],
 )
 
+gentbl_cc_library(
+    name = "codegen_cl_options_gen",
+    strip_include_prefix = "lib/CodeGen",
+    tbl_outs = {"lib/CodeGen/CodeGenCLOptions.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "lib/CodeGen/CodeGenCLOptions.td",
+    deps = ["//llvm:OptParserTdFiles"],
+)
+
 cc_library(
     name = "codegen",
     srcs = glob(
@@ -2305,6 +2315,7 @@ cc_library(
         ":basic_riscv_sifive_vector_builtin_cg_gen",
         ":basic_riscv_vector_builtin_cg_gen",
         ":cas",
+        ":codegen_cl_options_gen",
         ":codegen_utils",
         ":driver",
         ":frontend",
@@ -2340,6 +2351,7 @@ cc_library(
         "//llvm:MC",
         "//llvm:ObjCARC",
         "//llvm:Object",
+        "//llvm:Option",
         "//llvm:Passes",
         "//llvm:Plugins",
         "//llvm:ProfileData",
@@ -2399,6 +2411,7 @@ cc_library(
     ]),
     includes = ["include"],
     deps = [
+        ":config",
         "//llvm:Support",
     ],
 )
@@ -2645,6 +2658,15 @@ filegroup(
     ],
 )
 
+gentbl_cc_library(
+    name = "CIndexTestOptsTableGen",
+    strip_include_prefix = "tools/c-index-test",
+    tbl_outs = {"tools/c-index-test/Opts.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "tools/c-index-test/Opts.td",
+    deps = ["//llvm:OptParserTdFiles"],
+)
+
 cc_binary(
     name = "c-index-test",
     testonly = True,
@@ -2654,15 +2676,13 @@ cc_binary(
         "tools/c-index-test/JSONAggregation.cpp",
         "tools/c-index-test/JSONAggregation.h",
     ],
-    copts = [
-        "-Wno-uninitialized",
-    ],
     local_defines = select({
         "//third-party:llvm_libxml2_enabled": ["CLANG_HAVE_LIBXML=1"],
         "//conditions:default": [],
     }),
     stamp = 0,
     deps = [
+        ":CIndexTestOptsTableGen",
         ":ast",
         ":basic",
         ":codegen",
@@ -2678,6 +2698,7 @@ cc_binary(
         ":unified_symbol_resolution",
         "//llvm:Core",
         "//llvm:MC",
+        "//llvm:Option",
         "//llvm:Support",
         "//third-party:libxml2",
     ],
@@ -2699,15 +2720,35 @@ cc_library(
     ],
 )
 
+gentbl_cc_library(
+    name = "APINotesTestOptsTableGen",
+    strip_include_prefix = "tools/apinotes-test",
+    tbl_outs = {"tools/apinotes-test/Opts.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "tools/apinotes-test/Opts.td",
+    deps = ["//llvm:OptParserTdFiles"],
+)
+
 cc_binary(
     name = "apinotes-test",
     testonly = True,
     srcs = ["tools/apinotes-test/APINotesTest.cpp"],
     stamp = 0,
     deps = [
+        ":APINotesTestOptsTableGen",
         ":apinotes",
+        "//llvm:Option",
         "//llvm:Support",
     ],
+)
+
+gentbl_cc_library(
+    name = "ClangImportTestOptsTableGen",
+    strip_include_prefix = "tools/clang-import-test",
+    tbl_outs = {"tools/clang-import-test/Opts.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "tools/clang-import-test/Opts.td",
+    deps = ["//llvm:OptParserTdFiles"],
 )
 
 cc_binary(
@@ -2718,6 +2759,7 @@ cc_binary(
     ]),
     stamp = 0,
     deps = [
+        ":ClangImportTestOptsTableGen",
         ":ast",
         ":basic",
         ":codegen",
@@ -2726,6 +2768,7 @@ cc_binary(
         ":lex",
         ":parse",
         "//llvm:Core",
+        "//llvm:Option",
         "//llvm:Support",
         "//llvm:TargetParser",
     ],
@@ -2869,13 +2912,24 @@ cc_binary(
     ],
 )
 
+gentbl_cc_library(
+    name = "ClangDiffOptsTableGen",
+    strip_include_prefix = "tools/clang-diff",
+    tbl_outs = {"tools/clang-diff/Opts.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "tools/clang-diff/Opts.td",
+    deps = ["//llvm:OptParserTdFiles"],
+)
+
 cc_binary(
     name = "clang-diff",
     srcs = glob(["tools/clang-diff/*.cpp"]),
     stamp = 0,
     deps = [
+        ":ClangDiffOptsTableGen",
         ":ast-diff",
         ":tooling",
+        "//llvm:Option",
         "//llvm:Support",
     ],
 )
@@ -2911,6 +2965,15 @@ cc_binary(
     ],
 )
 
+gentbl_cc_library(
+    name = "offload_bundler_opts_gen",
+    strip_include_prefix = "tools/clang-offload-bundler",
+    tbl_outs = {"tools/clang-offload-bundler/Opts.inc": ["-gen-opt-parser-defs"]},
+    tblgen = "//llvm:llvm-tblgen",
+    td_file = "tools/clang-offload-bundler/Opts.td",
+    deps = ["//llvm:OptParserTdFiles"],
+)
+
 cc_binary(
     name = "clang-offload-bundler",
     srcs = glob(["tools/clang-offload-bundler/*.cpp"]),
@@ -2918,10 +2981,12 @@ cc_binary(
     deps = [
         ":basic",
         ":driver",
+        ":offload_bundler_opts_gen",
         ":tooling",
         "//llvm:BitWriter",
         "//llvm:Core",
         "//llvm:Object",
+        "//llvm:Option",
         "//llvm:Support",
         "//llvm:TargetParser",
     ],
@@ -2997,6 +3062,7 @@ cc_binary(
     deps = [
         ":basic",
         ":config",
+        ":driver",
         ":frontend",
         ":interpreter",
         ":lex",
@@ -3268,6 +3334,7 @@ cc_library(
         "//llvm:Support",
         "//mlir:CallOpInterfaces",
         "//mlir:ControlFlowInterfaces",
+        "//mlir:DataLayoutInterfaces",
         "//mlir:IR",
         "//mlir:LoopLikeInterface",
         "//mlir:Support",
@@ -3333,9 +3400,12 @@ cc_library(
     deps = [
         ":MLIRCIRTypeConstraintsIncGen",
         ":cir_dialect",
+        "//llvm:Support",
+        "//mlir:DataLayoutInterfaces",
         "//mlir:IR",
         "//mlir:OpenACCDialect",
         "//mlir:OpenACCOpsIncGen",
+        "//mlir:OpenACCUtils",
     ],
 )
 
@@ -3380,6 +3450,7 @@ cc_library(
         ":cir_dialect",
         "//llvm:Support",
         "//mlir:Analysis",
+        "//mlir:ControlFlowInterfaces",
         "//mlir:DataLayoutInterfaces",
         "//mlir:IR",
         "//mlir:SideEffectInterfaces",
@@ -3578,6 +3649,7 @@ cc_library(
         ":cir_target_lowering",
         ":cir_transforms",
         "//llvm:Core",
+        "//llvm:FrontendOffloading",
         "//llvm:Support",
         "//llvm:TargetParser",
         "//llvm:TransformUtils",
@@ -3586,6 +3658,7 @@ cc_library(
         "//mlir:DataLayoutInterfaces",
         "//mlir:FuncDialect",
         "//mlir:FuncToLLVM",
+        "//mlir:FunctionInterfaces",
         "//mlir:IR",
         "//mlir:LLVMCommonConversion",
         "//mlir:LLVMDialect",
@@ -3619,6 +3692,7 @@ cc_library(
         ":ast",
         ":basic",
         ":cir_all_dialects",
+        ":cir_analysis",
         ":cir_codegen",
         ":cir_dialect",
         ":cir_headers",
@@ -3627,6 +3701,7 @@ cc_library(
         ":codegen",
         ":codegen_utils",
         ":frontend",
+        ":sema",
         "//llvm:Core",
         "//llvm:FrontendOffloading",
         "//llvm:IPO",

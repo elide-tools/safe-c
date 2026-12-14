@@ -32,7 +32,7 @@ yaml-cpp ports, these show up most, in order:
 Safe C++ refuses the before column where it indexes or walks a raw pointer, or calls `new`, with errors like "pointer
 arithmetic is not allowed in Safe C++; use std::span, a container or an index" and "'new' is not allowed in Safe C++;
 use std::make_unique, std::make_shared or a container". The last row is the exception: a pointer you check for null
-first is accepted, and the ports moved to `std::optional` because it says "maybe no value" in the type.
+first is accepted, and the ports moved to `std::optional` because it puts "maybe no value" in the type.
 
 An index is also how objects point at each other: a field `uint32_t parent` (a position in a vector) instead of
 `Node *parent`, which can't dangle when the vector grows.
@@ -83,8 +83,41 @@ std::string_view g(const std::string& name) {
 ```
 
 It's the same idea as `struct Entry<'key, 'val>` in Rust. The compiler also checks that the body of `make`
-really does what its annotation says.
+really matches its annotation.
 
 If your class only holds one view, `[[gsl::Pointer]]` is enough. `std::vector`, `std::optional`,
 `std::array`, `std::deque` and `std::span` of these classes are checked too. Not supported yet: maps and
 sets of views, containers of containers of views, and saying one lifetime outlives another.
+
+## Libraries you don't control
+
+A third-party library's headers don't say which of its classes own memory and which only point into it, so code that
+uses them is refused. PyTorch's `c10::IntArrayRef` is a view like `std::span`, but without telling the compiler,
+`numel(v)` with a `std::vector` fails with "a temporary of a class that holds a borrow is not allowed".
+
+You don't have to change the library. Put an `APINotes.apinotes` file in the directory of its header:
+
+```yaml
+# c10/util/APINotes.apinotes
+Name: c10
+Namespaces:
+  - Name: c10
+    Tags:
+      - Name: ArrayRef
+        SafeCXXKind: view     # like [[gsl::Pointer]]; use owner for a container, like [[gsl::Owner]]
+```
+
+Include the library as a system header (`-isystem`) and add `-fapinotes`. Now code that uses it is checked like code
+that uses `std::span` and `std::vector`:
+
+```cpp
+std::vector<int64_t> v{2, 3};
+numel(v);                 // ok
+c10::IntArrayRef r(v);
+v.push_back(4);
+numel(r);                 // error: 'r' points into 'v', which a later call may move or free before 'r' is used
+```
+
+The library's own code is trusted, like the standard library: this checks your code, not the library's. A view
+class's methods are trusted as written, so mark a class `view` or `owner` only if it really behaves like
+`std::span` or `std::vector`.

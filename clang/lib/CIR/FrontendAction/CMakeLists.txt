@@ -12,9 +12,6 @@ add_clang_library(clangCIRFrontendAction
   SafeCOwnership.cpp
   SafeCInferBounds.cpp
 
-  DEPENDS
-  mlir-headers
-
   LINK_LIBS
   clangAST
   clangAnalysisLifetimeSafety
@@ -30,6 +27,7 @@ add_clang_library(clangCIRFrontendAction
   clangCodeGenUtils
   CIRRegisterAllDialects
   MLIRCIR
+  MLIRCIRAnalysis
   MLIRBytecodeWriter
   MLIRIR
   MLIRParser

@@ -13,7 +13,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Sema/AnalysisBasedWarnings.h"
-// TO_UPSTREAM(BoundsSafety)
 #include "SafeCState.h"
 #include "SemaLifetimeSafety.h"
 #include "SemaSafeCXX.h"
@@ -37,6 +36,7 @@
 #include "clang/Analysis/Analyses/Consumed.h"
 #include "clang/Analysis/Analyses/LifetimeSafety/LifetimeSafety.h"
 #include "clang/Analysis/Analyses/NullabilitySafety.h"
+#include "clang/Analysis/Analyses/Ownership/SelfContainment.h"
 #include "clang/Analysis/Analyses/ReachableCode.h"
 #include "clang/Analysis/Analyses/ThreadSafety.h"
 #include "clang/Analysis/Analyses/UninitializedValues.h"
@@ -47,12 +47,13 @@
 #include "clang/Analysis/FlowSensitive/DataflowWorklist.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticSema.h"
+#include "clang/Basic/DiagnosticUtils.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Preprocessor.h"
+// TO_UPSTREAM(BoundsSafety)
 #include "clang/Sema/BoundsSafetySuggestions.h"
 #include "clang/Sema/ScopeInfo.h"
-#include "clang/Sema/SemaInternal.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
@@ -350,9 +351,9 @@ static bool throwEscapes(Sema &S, const CXXThrowExpr *E, CFGBlock &ThrowBlock,
       if (auto *Catch =
               dyn_cast_or_null<CXXCatchStmt>(Succ->getLabel())) {
         QualType Caught = Catch->getCaughtType();
-        if (Caught.isNull() || // catch (...) catches everything
+        if (Caught.isNull() ||  // catch (...) catches everything
             !E->getSubExpr() || // throw; is considered cuaght by any handler
-            S.handlerCanCatch(Caught, E->getSubExpr()->getType()))
+            S.Context.handlerCanCatch(Caught, E->getSubExpr()->getType()))
           // Exception doesn't escape via this path.
           break;
       } else {
@@ -414,13 +415,6 @@ static void checkThrowInNonThrowingFunc(Sema &S, const FunctionDecl *FD,
     if (throwEscapes(S, Throw, Block, BodyCFG))
       EmitDiagForCXXThrowInNonThrowingFunc(S, Throw->getThrowLoc(), FD);
   });
-}
-
-static bool isNoexcept(const FunctionDecl *FD) {
-  const auto *FPT = FD->getType()->castAs<FunctionProtoType>();
-  if (FPT->isNothrow() || FD->hasAttr<NoThrowAttr>())
-    return true;
-  return false;
 }
 
 /// Checks if the given expression is a reference to a function with
@@ -781,25 +775,36 @@ struct CheckFallThroughDiagnostics {
 
   bool checkDiagnostics(DiagnosticsEngine &D, bool ReturnsVoid,
                         bool HasNoReturn) const {
+    // A diagnostic with an ID of 0 is turned off.
+    bool ReturnsNonVoidIgnored =
+        !diag_FallThrough_ReturnsNonVoid ||
+        D.isIgnored(diag::warn_falloff_nonvoid, FuncLoc);
     if (FunKind == diag::FalloffFunctionKind::Function) {
-      return (ReturnsVoid ||
-              D.isIgnored(diag::warn_falloff_nonvoid, FuncLoc)) &&
+      return (ReturnsVoid || ReturnsNonVoidIgnored) &&
              (!HasNoReturn ||
               D.isIgnored(diag::warn_noreturn_has_return_expr, FuncLoc)) &&
              (!ReturnsVoid ||
               D.isIgnored(diag::warn_suggest_noreturn_block, FuncLoc));
     }
     if (FunKind == diag::FalloffFunctionKind::Coroutine) {
-      return (ReturnsVoid ||
-              D.isIgnored(diag::warn_falloff_nonvoid, FuncLoc)) &&
-             (!HasNoReturn);
+      return (ReturnsVoid || ReturnsNonVoidIgnored) && (!HasNoReturn);
     }
     // For blocks / lambdas.
-    return ReturnsVoid && !HasNoReturn;
+    return (ReturnsVoid || !diag_FallThrough_ReturnsNonVoid) && !HasNoReturn;
   }
 };
 
 } // anonymous namespace
+
+/// Whether ClangIR issues -Wreturn-type for \p D instead of the CFG:
+/// functions, lambdas and coroutines (-fclangir-analysis-warnings=return-type).
+static bool isReturnTypeIssuedByClangIR(const sema::AnalysisBasedWarnings &AW,
+                                        const Decl *D) {
+  // TODO: Blocks and ObjC methods are not implemented in ClangIR yet, so the
+  // CFG still checks them.
+  return AW.isIssuedByClangIR(ClangIRAnalysisWarning::ReturnType) &&
+         isa<FunctionDecl>(D);
+}
 
 /// CheckFallThroughForBody - Check that we don't fall off the end of a
 /// function that should return a value.  Check that we don't fall off the end
@@ -4160,10 +4165,39 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   // pragma. Each diagnostic is still filtered at its own location.
   if (S.getLangOpts().NullabilitySafety)
     NullabilitySafetyTUAnalysis(S, TU, OnlyCleanBodies);
+
+  if (ownership::shouldRunSelfContainmentInference(S.getDiagnostics()))
+    ownership::inferClassSelfContainment(S.getASTContext());
 }
+
+namespace {
+// Safe C++: the analyses' errors (the borrow checker's, the bans') leave the
+// AST valid, so they count as safety errors. A template body instantiated
+// while another body is parsed (an auto return type, an implicit member) is
+// analyzed right then, and an error of its own uncounted would mark that
+// other body as having errors and skip all its checks.
+class AnalysisErrorsAreSafetyErrors {
+  Sema &S;
+  unsigned Errors, SafetyErrors;
+
+public:
+  AnalysisErrorsAreSafetyErrors(Sema &S)
+      : S(S), Errors(S.getDiagnostics().getNumErrors()),
+        SafetyErrors(S.NumSafeCSafetyErrors) {}
+  ~AnalysisErrorsAreSafetyErrors() {
+    if (!S.getLangOpts().SafeCXX)
+      return;
+    unsigned New = S.getDiagnostics().getNumErrors() - Errors;
+    unsigned NewSafety = S.NumSafeCSafetyErrors - SafetyErrors;
+    if (New > NewSafety)
+      S.NumSafeCSafetyErrors += New - NewSafety;
+  }
+};
+} // namespace
 
 void clang::sema::AnalysisBasedWarnings::IssueWarningsForImplicitFunction(
     const Decl *D) {
+  AnalysisErrorsAreSafetyErrors CountAsSafety(S);
   // Currently this runs only lifetime safety: a default member initializer
   // applied by a synthesized constructor can bind a view/pointer member to a
   // temporary that dies at the end of construction -- a dangling field that
@@ -4225,6 +4259,7 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
     flushDiagnostics(S, fscope);
     return;
   }
+  AnalysisErrorsAreSafetyErrors CountAsSafety(S);
 
   const Stmt *Body = D->getBody();
   assert(Body);
@@ -4281,7 +4316,7 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
 
   // Warning: check missing 'return'
   if (P.enableCheckFallThrough) {
-    const CheckFallThroughDiagnostics &CD =
+    CheckFallThroughDiagnostics CD =
         (isa<BlockDecl>(D) ? CheckFallThroughDiagnostics::MakeForBlock()
          : (isa<CXXMethodDecl>(D) &&
             cast<CXXMethodDecl>(D)->getOverloadedOperator() == OO_Call &&
@@ -4290,6 +4325,8 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
              : (fscope->isCoroutine()
                     ? CheckFallThroughDiagnostics::MakeForCoroutine(D)
                     : CheckFallThroughDiagnostics::MakeForFunction(S, D)));
+    if (isReturnTypeIssuedByClangIR(*this, D))
+      CD.diag_FallThrough_ReturnsNonVoid = 0;
     CheckFallThroughForBody(S, D, Body, BlockType, CD, AC);
   }
 
@@ -4420,13 +4457,19 @@ void clang::sema::AnalysisBasedWarnings::IssueWarnings(
   // Check for throw out of non-throwing function.
   if (!Diags.isIgnored(diag::warn_throw_in_noexcept_func, D->getBeginLoc()))
     if (const FunctionDecl *FD = dyn_cast<FunctionDecl>(D))
-      if (S.getLangOpts().CPlusPlus && !fscope->isCoroutine() && isNoexcept(FD))
+      if (S.getLangOpts().CPlusPlus && !fscope->isCoroutine() &&
+          FD->isNothrow())
         checkThrowInNonThrowingFunc(S, FD, AC);
 
   /*TO_UPSTREAM(BoundsSafety) ON*/
+  // Safe C keeps analyzing after errors, but only bodies that had none of
+  // their own: error recovery can leave a dependent _Generic in a body that
+  // this walk is not written for (issue #254).
   if (S.getLangOpts().BoundsSafety &&
-      !Diags.isIgnored(diag::warn_bounds_safety_conv_single_to_implicit_indexable,
-                       D->getBeginLoc())) {
+      !(S.hasUncompilableErrorOccurred() && !S.safeC().flowChecked(S, D)) &&
+      !Diags.isIgnored(
+          diag::warn_bounds_safety_conv_single_to_implicit_indexable,
+          D->getBeginLoc())) {
     BoundsSafetySuggestionReporter Reporter(S);
     checkBoundsSafetySuggestions(D, Reporter, S);
   }

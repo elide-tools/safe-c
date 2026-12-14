@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 370" width="860" height="370" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<style>
+  .lang{fill:#eef1f5;stroke:#9aa6b6;stroke-width:1.5}
+  .edge{fill:none;stroke:#1a7f37;stroke-width:5}
+  .safe{fill:#c8ecd2}
+  .div{fill:none;stroke:#1a7f37;stroke-width:1.2;stroke-dasharray:4 4}
+  text{text-anchor:middle;fill:#1f2733}
+  .t{font-size:15px;font-weight:600}
+  .a{font-size:14px;font-weight:600}
+  .s{font-size:12px;fill:#36503d}
+  .r{font-size:12px;fill:#6b7686}
+  .big{font-size:20px;font-weight:700;fill:#1a7f37}
+</style>
+<rect width="860" height="370" fill="#fff"/>
+
+  <circle cx="220" cy="185" r="155" class="lang"/>
+  <text x="220" y="61" class="t">ISO C</text>
+  <text x="220" y="99" class="r">refused: pointer casts, unions of pointers,</text><text x="220" y="114" class="r">unchecked library calls</text>
+  <circle cx="186" cy="213" r="80" class="edge"/><circle cx="262" cy="203" r="60" class="edge"/>
+  <circle cx="186" cy="213" r="80" class="safe"/><circle cx="262" cy="203" r="60" class="safe"/>
+  <clipPath id="in-c"><circle cx="186" cy="213" r="80"/></clipPath>
+  <circle cx="262" cy="203" r="60" class="div" clip-path="url(#in-c)"/>
+  <text x="160" y="211" class="t">checked</text>
+  <text x="160" y="228" class="t">subset</text>
+  <text x="270" y="204" class="a">annotations</text><text x="270" y="221" class="s">_Owned, _View,</text><text x="270" y="235" class="s">__counted_by</text>
+  <text x="206" y="323" class="big">Safe C</text>
+
+  <circle cx="640" cy="185" r="155" class="lang"/>
+  <text x="640" y="61" class="t">ISO C++</text>
+  <text x="640" y="99" class="r">refused: new, delete, pointer math,</text><text x="640" y="114" class="r">unchecked casts, unions</text>
+  <circle cx="606" cy="213" r="80" class="edge"/><circle cx="682" cy="203" r="56" class="edge"/>
+  <circle cx="606" cy="213" r="80" class="safe"/><circle cx="682" cy="203" r="56" class="safe"/>
+  <clipPath id="in-cxx"><circle cx="606" cy="213" r="80"/></clipPath>
+  <circle cx="682" cy="203" r="56" class="div" clip-path="url(#in-cxx)"/>
+  <text x="580" y="211" class="t">checked</text>
+  <text x="580" y="228" class="t">subset</text>
+  <text x="690" y="204" class="a">attributes</text><text x="690" y="221" class="s">lifetimebound,</text><text x="690" y="235" class="s">gsl::Pointer</text>
+  <text x="626" y="323" class="big">Safe C++</text>
+</svg>

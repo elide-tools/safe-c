@@ -25,14 +25,14 @@ If you have C or C++ that parses untrusted input, try one file:
    [Open an issue](https://github.com/safe-c-project/safe-c/issues/new). A program it accepts that still breaks
    memory is a hole: [report it with the hole template](https://github.com/safe-c-project/safe-c/issues/new?template=hole.md).
 
-A rejected correct program is a bug worth reporting too: it is how the rules get easier to live with.
+A rejected correct program is a bug to report too: it is how the rules get easier to live with.
 
 ## You do not have to build with it
 
 Safe C works as a checker. Run it in CI and keep building and shipping with the compiler you use today:
 
 ```sh
-safecc -fsyntax-only src/*.c        # Safe C: checks, writes no object code
+safecc -fsyntax-only src/*.c        # Safe C: check only, no object files
 safec++ -fsyntax-only src/*.cpp     # Safe C++: the same, on any platform
 ```
 

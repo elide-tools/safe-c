@@ -1898,7 +1898,9 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
       KV.second.Why = "its variable's scope ended";
     }
   Var X;
-  X.Name = Op.getName().str();
+  // CIR marks the return value slot with return_slot and leaves it unnamed;
+  // the rest of this pass knows it by its old name.
+  X.Name = Op.getReturnSlot() ? std::string("__retval") : Op.getName().str();
   X.Pointer = isPtr(T);
   const ParmVarDecl *Parm = nullptr;
   for (const ParmVarDecl *P : FD->parameters())
@@ -4097,12 +4099,24 @@ void Consumer::HandleTranslationUnit(ASTContext &Ctx) {
       A.erase();
     }
   });
-  // '= {0}' fills a struct inside another with zeros, as a 'u8 *'. (Zeros are
-  // null owners, so nothing can be freed twice or used after it.)
+  // '= {0}' fills a struct inside another with zeros, as a 'u8 *' then a
+  // 'void *', or (newer ClangIR) straight as a 'void *'. (Zeros are null
+  // owners, so nothing can be freed twice or used after it.)
   Gen.getModule().walk([](cir::MemSetOp Op) {
     auto C = Op.getVal().getDefiningOp<cir::ConstantOp>();
     auto Zero = C ? mlir::dyn_cast<cir::IntAttr>(C.getValue()) : cir::IntAttr();
     auto ToVoid = Op.getDst().getDefiningOp<cir::CastOp>();
+    if (Zero && Zero.getValue().isZero() && ToVoid && ToVoid->hasOneUse() &&
+        ToVoid.getSrc().getDefiningOp<cir::GetMemberOp>()) {
+      auto From = mlir::dyn_cast<cir::PointerType>(ToVoid.getSrc().getType());
+      auto To = mlir::dyn_cast<cir::PointerType>(ToVoid.getType());
+      if (From && To && mlir::isa<cir::RecordType>(From.getPointee()) &&
+          mlir::isa<cir::VoidType>(To.getPointee())) {
+        Op.erase();
+        ToVoid.erase();
+        return;
+      }
+    }
     auto ToByte = ToVoid ? ToVoid.getSrc().getDefiningOp<cir::CastOp>() : cir::CastOp();
     if (!Zero || !Zero.getValue().isZero() || !ToByte || !ToVoid->hasOneUse() ||
         !ToByte->hasOneUse() || !ToByte.getSrc().getDefiningOp<cir::GetMemberOp>())

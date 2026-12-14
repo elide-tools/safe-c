@@ -169,7 +169,7 @@ past the end: `std::back_inserter(out)` or a stream iterator. The one plain iter
 transform, `std::transform(s.begin(), s.end(), s.begin(), f)` with the same `std::string`, `std::vector`,
 `std::array` or `std::deque` variable: each result goes over the element it was computed from. The transform still
 counts as assigning every element, so views into the elements end. The ranges form,
-`std::ranges::transform(s, s.begin(), f)`, is refused (it hands `s` itself to the call along with an iterator into
+`std::ranges::transform(s, s.begin(), f)`, is refused (it passes `s` itself to the call along with an iterator into
 it); write the iterator form. Any other output (`s.begin() + 1`, another container, a binary transform) is refused.
 
 ## Lambdas
@@ -218,7 +218,8 @@ as one value that borrows everything any element borrows:
 
 A container library of your own is trusted the way libc++ is when it is included as a system header (`-isystem`).
 Mark each container `[[gsl::Owner]]`; nothing else changes in the library. Its own code (raw storage, destructor, copies,
-`swap`) is not checked, as with `std::vector`. The code that uses it is:
+`swap`) is not checked, as with `std::vector`. This works with no C++ standard library at all (`-nostdinc++`).
+The code that uses it is:
 
 - A method that returns a reference or view borrows the object (`int &r = v[0];`), shared if the method is const. A free
   function of the library that takes the container borrows from it.
@@ -237,6 +238,15 @@ The library answers for its own code: a method with a const twin must not move t
 its bounds.
 
 ## Threads
+
+To let threads work on the caller's locals, use `safe::join` (`<safe/join.hpp>`): each thread gets a reference to one
+object, the threads are joined before the call returns, and two threads never get the same object:
+
+```cpp
+std::vector<int> left = ..., right = ...;
+safe::join([](std::vector<int> &v) { std::sort(v.begin(), v.end()); }, left,
+           [](std::vector<int> &v) { std::sort(v.begin(), v.end()); }, right);
+```
 
 Threads are `std::jthread`, which needs libc++ 20 or later (Xcode 16's libc++ has none). A thread receives only what it owns. To share data between threads, use one of these:
 
@@ -295,6 +305,7 @@ every standard. `-fsafe-cxx` accepts `-std=c++17` and later.
 | `<safe/parse.hpp>` | `safe::parse<T>(std::string_view)` for integers and floating point returns `result<T>`; `"12abc"`, `" 1"` and `""` are `invalid_argument`, too big is `result_out_of_range` (compare `error()` with a `std::errc`) | `std::stoi` throws and stops at the first bad character (`"12abc"` is 12); `std::from_chars` takes a pointer range checked code cannot form |
 | `<safe/guarded.hpp>` | `safe::guarded<T>`: a mutex that owns its data (Rust's `Mutex<T>`). `lock()` returns a `safe::guard<T>`; `get()` or `*` on the guard gives the `T &` | A monitor class has to be written per type; this one holds any `T` |
 | `<safe/synchronized.hpp>` | `safe::synchronized<T>`: a reader-writer lock that owns its data (Rust's `RwLock<T>`). `read()` returns a guard giving `const T &`, `write()` one giving `T &` | `std::shared_mutex` is refused: a method could write a field under the reader lock |
+| `<safe/join.hpp>` | `safe::join(f1, a1, f2, a2, ...)`: runs each `f(a)` on its own thread and returns when all are done (Rust's `thread::scope`, rayon's `join`). Each `a` is a named, non-const object that no other argument overlaps, and each function captures only owned data. |
 
 A TCP echo with no descriptor number, pointer or length in it:
 
@@ -341,6 +352,6 @@ It has no API notes entry: share it as `std::shared_ptr<const safe::synchronized
 const `T` hands out nothing writable (a `const std::unique_ptr<int>` still gives `int &`, so
 `synchronized<std::unique_ptr<int>>` cannot be shared). A thread that locks one it already holds, in either mode, stops.
 
-A class in a system header is a monitor only if it says so in API notes: a `std::mutex` field there is not checked
+A class in a system header is a monitor only if API notes mark it as one: a `std::mutex` field there is not checked
 against the monitor rules.
 

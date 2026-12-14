@@ -50,7 +50,7 @@ shows what they access.
 | `malloc` memory starts zeroed; memory that does not (`realloc`, a VLA) holds no pointers | core (zeroed heap) |
 | A non-null pointer read from a field, element or global that was never set traps | core |
 
-## 3. A pointer is what its type says
+## 3. A pointer is only what its type declares
 
 | Rule | Lean |
 |---|---|

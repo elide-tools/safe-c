@@ -30,7 +30,11 @@
 /// of the objects it references. Such type should not reference any objects whose
 /// lifetime is controlled externally. This annotation allows Swift to import methods
 /// that return a `class` or `struct` type that is annotated with this macro.
-#define SWIFT_SELF_CONTAINED __attribute__((swift_attr("import_owned")))
+/// The type is imported as an escapable Swift value; in safe interop mode
+/// this ensures that the type is not marked as unsafe.
+#define SWIFT_SELF_CONTAINED \
+  __attribute__((swift_attr("import_owned"))) \
+  __attribute__((swift_attr("Escapable")))
 
 /// Specifies that a method returns a value that is presumed to contain
 /// objects whose lifetime is not dependent on `this` or other parameters passed
@@ -271,22 +275,24 @@
 #define SWIFT_COPYABLE_IF(...) \
   __attribute__((swift_attr("copyable_if:" _CXX_INTEROP_CONCAT(__VA_ARGS__))))
 
-/// Specifies that a specific class or struct should be imported
-/// as a non-escapable Swift value type.
-#define SWIFT_NONESCAPABLE \
+/// Specifies that a specific class or struct is a view: it refers to objects
+/// whose lifetime is controlled externally, and is imported as a
+/// non-escapable Swift value type.
+#define SWIFT_VIEW \
   __attribute__((swift_attr("~Escapable")))
 
-/// Specifies that a specific class or struct should be imported
-/// as an escapable Swift value. While this matches the default behavior,
-/// in safe mode interop mode it ensures that the type is not marked as
-/// unsafe.
-#define SWIFT_ESCAPABLE \
-  __attribute__((swift_attr("Escapable")))
-
-/// Specifies that a C++ `class` or `struct` should be imported as a escapable
-/// Swift value if all of the specified template arguments are escapable.
-#define SWIFT_ESCAPABLE_IF(...) \
+/// Specifies that a C++ `class` or `struct` is self-contained (see
+/// SWIFT_SELF_CONTAINED) and should be imported as an escapable Swift value
+/// if all of the specified template arguments are escapable.
+#define SWIFT_SELF_CONTAINED_IF(...) \
+  __attribute__((swift_attr("import_owned"))) \
   __attribute__((swift_attr("escapable_if:" _CXX_INTEROP_CONCAT(__VA_ARGS__))))
+
+/// Deprecated spellings of SWIFT_VIEW, SWIFT_SELF_CONTAINED and
+/// SWIFT_SELF_CONTAINED_IF.
+#define SWIFT_NONESCAPABLE SWIFT_VIEW
+#define SWIFT_ESCAPABLE SWIFT_SELF_CONTAINED
+#define SWIFT_ESCAPABLE_IF(...) SWIFT_SELF_CONTAINED_IF(__VA_ARGS__)
 
 /// Specifies that the return value is passed as owned for functions and
 /// methods returning types annotated as `SWIFT_SHARED_REFERENCE`
@@ -364,6 +370,51 @@
 /// contains annotations that would trigger it otherwise.
 #define SWIFT_NO_SAFE_WRAPPER __attribute__((swift_attr("no_safe_wrapper")))
 
+/// Specifies that the value returned by a function refers to objects that stay
+/// valid for as long as the foreign reference type instance it depends on is
+/// alive: no operation on that instance, including one through an alias,
+/// destroys, deallocates or moves them, or shrinks the range they are in. Their
+/// values may still change. The dependency is expressed with 'lifetimebound' on
+/// 'this' or on a parameter that is a pointer or reference to the instance.
+///
+/// Foreign reference types are shared, so without this annotation Swift does
+/// not generate safe wrapper overloads for functions whose result depends on
+/// one. With it, such functions can get wrappers returning a Span or Ref of
+/// Cell or ConstCell, which allow the objects to be mutated through aliases.
+///
+/// On a virtual method, the promise also has to hold for every override, since
+/// the wrapper of the annotated method dispatches to the overrides.
+#define SWIFT_STABLE_VIEW __attribute__((swift_attr("stable_view")))
+
+/// Specifies that a parameter does not escape the function: the callee does
+/// not retain the pointer or object passed to it beyond the duration of the
+/// call. Swift imports such a parameter as it would one annotated with
+/// `[[clang::noescape]]`. Unlike `[[clang::noescape]]`, this annotation does
+/// not change the canonical C++ function type, its name mangling, or the code
+/// clang generates.
+///
+/// Swift already treats C++ reference parameters and the implicit `this`
+/// parameter of a member function as non-escaping, so this annotation is not
+/// needed on them, and Swift ignores it there. The exception is a reference to
+/// a block, where it makes the block non-escaping.
+///
+/// Place it after the parameter name. It must follow any `[[...]]` attributes
+/// in the same position. On an Objective-C method parameter, place it between
+/// the parenthesized type and the parameter name. Swift ignores it in other
+/// positions, such as before or within the parameter's type, where it
+/// annotates the type rather than the parameter. As a result, it cannot be
+/// applied to an unnamed parameter.
+///
+/// For example:
+///  ```c++
+///    void process(View v SWIFT_NOESCAPE);
+///
+///    struct Buffer {
+///      void consume(const int *p SWIFT_NOESCAPE) const;
+///    };
+///  ```
+#define SWIFT_NOESCAPE __attribute__((swift_attr("noescape")))
+
 #else  // #if _CXX_INTEROP_HAS_ATTRIBUTE(swift_attr)
 
 // Empty defines for compilers that don't support `attribute(swift_attr)`.
@@ -381,6 +432,8 @@
 #define SWIFT_NONCOPYABLE
 #define SWIFT_NONCOPYABLE_WITH_DESTROY(_destroy)
 #define SWIFT_COPYABLE_IF(...)
+#define SWIFT_VIEW
+#define SWIFT_SELF_CONTAINED_IF(...)
 #define SWIFT_NONESCAPABLE
 #define SWIFT_ESCAPABLE
 #define SWIFT_ESCAPABLE_IF(...)
@@ -391,8 +444,16 @@
 #define SWIFT_UNSAFE
 #define SWIFT_SAFE
 #define SWIFT_NO_SAFE_WRAPPER
+#define SWIFT_STABLE_VIEW
+#define SWIFT_NOESCAPE
 
 #endif // #if _CXX_INTEROP_HAS_ATTRIBUTE(swift_attr)
+
+#ifdef __clang__
+#pragma clang deprecated(SWIFT_NONESCAPABLE, "use SWIFT_VIEW instead")
+#pragma clang deprecated(SWIFT_ESCAPABLE, "use SWIFT_SELF_CONTAINED instead")
+#pragma clang deprecated(SWIFT_ESCAPABLE_IF, "use SWIFT_SELF_CONTAINED_IF instead")
+#endif
 
 #undef _CXX_INTEROP_HAS_ATTRIBUTE
 

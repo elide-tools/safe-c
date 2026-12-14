@@ -897,6 +897,8 @@ def err_arm_invalid_specialreg : Error<"invalid special register for builtin">;
 def err_arm_invalid_coproc : Error<"coprocessor %0 must be configured as "
   "%select{GCP|CDE}1">;
 def warn_invalid_cpu_supports : Warning<"invalid cpu feature string for builtin">;
+def err_cpu_builtin_string_literal_char_width : Error<
+  "CPU builtin argument must be a narrow string literal">;
 def err_invalid_cpu_is : Error<"invalid cpu name for builtin">;
 def err_invalid_cpu_specific_dispatch_value : Error<
 "invalid option '%0' for %select{cpu_specific|cpu_dispatch}1">;
@@ -1243,6 +1245,9 @@ def warn_pragma_pack_invalid_alignment : Warning<
   InGroup<IgnoredPragmas>;
 def err_pragma_pack_invalid_alignment : Error<
   warn_pragma_pack_invalid_alignment.Summary>;
+def warn_pragma_pack_fpack_struct : Warning<
+  "#pragma pack has no effect with -fpack-struct; ignored">,
+  InGroup<IgnoredPragmas>;
 def warn_pragma_pack_non_default_at_include : Warning<
   "non-default #pragma pack value changes the alignment of struct or union "
   "members in the included file">, InGroup<PragmaPackSuspiciousInclude>,
@@ -1882,6 +1887,7 @@ def note_unsatisfied_trait
     : Note<"%0 is not %enum_select<TraitName>{"
            "%TriviallyRelocatable{trivially relocatable}|"
            "%TriviallyCopyable{trivially copyable}|"
+           "%TriviallyCopyConstructible{trivially copy constructible}|"
            "%Empty{empty}|"
            "%StandardLayout{standard-layout}|"
            "%Aggregate{aggregate}|"
@@ -1904,6 +1910,8 @@ def note_unsatisfied_trait_reason
            "%NTRField{has a non-trivially-relocatable member %1 of type %2}|"
            "%NTCBase{has a non-trivially-copyable base %1}|"
            "%NTCField{has a non-trivially-copyable member %1 of type %2}|"
+           "%NTCCBase{has a non-trivially-copy-constructible base %1}|"
+           "%NTCCField{has a non-trivially-copy-constructible member %1 of type %2}|"
            "%NonEmptyMember{has a non-static data member %1 of type %2}|"
            "%PolymorphicType{is a polymorphic type}|"
            "%VirtualFunction{has a virtual function %1}|"
@@ -1921,6 +1929,8 @@ def note_unsatisfied_trait_reason
            "%UserDeclaredCtr{has a user-declared constructor}|"
            "%InheritedCtr{has an inherited constructor}|"
            "%DeletedCtr{has a deleted %select{copy|move}1 "
+           "constructor}|"
+           "%InaccessibleCtr{has an inaccessible %select{copy|move}1 "
            "constructor}|"
            "%UserProvidedAssign{has a user provided %select{copy|move}1 "
            "assignment operator}|"
@@ -3252,7 +3262,7 @@ def err_non_bool_atomic_constraint : Error<
   "atomic constraint must be of type 'bool' (found %0)">;
 def err_template_arg_list_constraints_not_satisfied : Error<
   "constraints not satisfied for %select{class template|function template|variable template|alias template|"
-  "template template parameter|template}0 %1%2">;
+  "template template parameter|template}0 %1 %2">;
 def note_substituted_constraint_expr_is_ill_formed : Note<
   "because substituted constraint expression is ill-formed%0">;
 def note_constraint_references_error
@@ -4443,11 +4453,12 @@ def warn_thread_attribute_ignored : Warning<
   InGroup<ThreadSafetyAttributes>, DefaultIgnore;
 def warn_thread_attribute_not_on_non_static_member : Warning<
   "%0 attribute without capability arguments can only be applied to non-static "
-  "methods of a class">,
+  "methods and function pointer members of a class">,
   InGroup<ThreadSafetyAttributes>, DefaultIgnore;
 def warn_thread_attribute_not_on_capability_member : Warning<
-  "%0 attribute without capability arguments refers to 'this', but %1 isn't "
-  "annotated with 'capability' or 'scoped_lockable' attribute">,
+  "%0 attribute without capability arguments refers to "
+  "%select{'this'|the object it is called through}2, but %1 isn't annotated "
+  "with 'capability' or 'scoped_lockable' attribute">,
   InGroup<ThreadSafetyAttributes>, DefaultIgnore;
 def warn_thread_attribute_argument_not_lockable : Warning<
   "%0 attribute requires arguments whose type is annotated "
@@ -10062,7 +10073,7 @@ def err_cannot_pass_to_vararg_format : Error<
   "string was %3">;
 
 def err_typecheck_call_invalid_ordered_compare : Error<
-  "ordered compare requires two args of floating point type"
+  "floating point comparison requires two arguments of floating point type"
   "%diff{ ($ and $)|}0,1">;
 def err_typecheck_call_invalid_unary_fp : Error<
   "floating point classification requires argument of floating point type "
@@ -11349,6 +11360,7 @@ def note_lifetime_safety_escapes_to_field_here: Note<"escapes to this field">;
 def note_lifetime_safety_escapes_to_global_here: Note<"escapes to this global storage">;
 def note_lifetime_safety_escapes_to_static_storage_here: Note<"escapes to this static storage">;
 def note_lifetime_safety_escapes_to_param_here: Note<"escapes to this parameter">;
+def note_lifetime_safety_escapes_to_object_here: Note<"escapes to the object">;
 def note_lifetime_safety_lifetimebound_here: Note<"'lifetimebound' attribute appears here on the definition">;
 def note_lifetime_safety_aliases_storage : Note<"%0 aliases the storage of %1">;
 def note_lifetime_safety_aliases_storage_lifetimebound : Note<
@@ -11415,6 +11427,72 @@ def warn_lifetime_safety_destructor_use_after_invalidation
 
 def note_lifetime_safety_owned_field_suggestion
     : Note<"if %0 is owned by the class, mark the method [[clang::lifetimebound]]">;
+
+// Diagnostics of the type-ownership analyses.
+def warn_type_ownership_annotation_mismatch : Warning<
+  "type %q0 is annotated as '%1' but was inferred as '%2'">,
+  InGroup<TypeOwnershipAnnotationMismatch>, DefaultIgnore;
+
+def warn_type_ownership_could_not_infer_self_containment : Warning<
+  "could not infer the self-containment of type %q0">,
+  InGroup<TypeOwnershipFailedToInfer>, DefaultIgnore;
+
+def warn_type_ownership_suggest_trivially_self_contained : Warning<
+  "type %q0 was inferred as 'trivially-self-contained'">,
+  InGroup<TypeOwnershipSuggestTriviallySelfContained>, DefaultIgnore;
+
+def warn_type_ownership_suggest_self_contained : Warning<
+  "type %q0 was inferred as 'self-contained'">,
+  InGroup<TypeOwnershipSuggestSelfContained>, DefaultIgnore;
+
+def warn_type_ownership_suggest_view : Warning<
+  "type %q0 was inferred as 'view'">,
+  InGroup<TypeOwnershipSuggestView>, DefaultIgnore;
+
+def note_type_ownership_holds_field_inferred : Note<
+  "holds field %quoted0 of type %q1 that "
+  "%select{was inferred as '%3'|was annotated as '%3'|could not be inferred|"
+  "was annotated as 'self-contained' if its template arguments are}2">;
+
+def note_type_ownership_derives_from_base_inferred : Note<
+  "derives from class %q0 that "
+  "%select{was inferred as '%2'|was annotated as '%2'|could not be inferred|"
+  "was annotated as 'self-contained' if its template arguments are}1">;
+
+def note_type_ownership_holds_field : Note<
+  "holds %select{reference|unmanaged raw-pointer}0 "
+  "field %quoted1">;
+
+def note_type_ownership_points_to_inferred : Note<
+  "holds pointer field %quoted0 to type %q1 that "
+  "%select{was inferred as '%3'|was annotated as '%3'|could not be inferred|"
+  "was annotated as 'self-contained' if its template arguments are}2">;
+
+def note_type_ownership_points_to_opaque : Note<
+  "holds pointer field %quoted0 to %select{incomplete type %1|opaque type %1|"
+  "type %1 that is not instantiated in this translation unit}2">;
+
+def note_type_ownership_opaque_dtor : Note<
+  "declares a destructor whose body is not visible">;
+
+def note_type_ownership_not_instantiated_dtor : Note<
+  "destructor was not instantiated for this specialization">;
+
+def note_type_ownership_decomposed_template_argument : Note<
+  "decomposed into template argument %0 of type %1 that "
+  "%select{was inferred as '%3'|was annotated as '%3'|could not be inferred|"
+  "was annotated as 'self-contained' if its template arguments are}2">;
+
+def warn_type_ownership_escapable_if_not_template : Warning<
+  "conditional self-containment may only be declared on a class template">,
+  InGroup<TypeOwnershipMalformedAnnotation>, DefaultIgnore;
+def warn_type_ownership_escapable_if_empty : Warning<
+  "empty conditional self-containment is ignored">,
+  InGroup<TypeOwnershipMalformedAnnotation>, DefaultIgnore;
+def warn_type_ownership_escapable_if_unknown_param : Warning<
+  "'%0' %select{does not name a template parameter of this template|"
+  "is not a type template parameter}1">,
+  InGroup<TypeOwnershipMalformedAnnotation>, DefaultIgnore;
 
 // For non-floating point, expressions of the form x == x or x != x
 // should result in a warning, since these always evaluate to a constant.
@@ -11851,6 +11929,8 @@ def err_x86_builtin_invalid_scale : Error<
   "scale argument must be 1, 2, 4, or 8">;
 def err_x86_builtin_tile_arg_duplicate : Error<
   "tile arguments must refer to different tiles">;
+def err_x86_builtin_invalid_scale_group : Error<
+  "scale group argument must have bits 2, 5, 6, and 7 clear">;
 
 def err_builtin_target_unsupported : Error<
   "builtin is not supported on this target">;
@@ -12266,6 +12346,47 @@ def ext_opencl_ext_vector_type_rgba_selector: ExtWarn<
 def err_openclcxx_placement_new : Error<
   "use of placement new requires explicit declaration">;
 
+// OpenCL C Cooperative Matrix.
+def err_coopmat_without_pragma
+    : Error<"cooperative matrix types require OpenCL extension '%0' to be enabled via pragma">;
+
+def err_invalid_coopmat_attr
+    : Error<"invalid '%0' argument of cooperative matrix attribute">;
+
+def err_invalid_coopmat_mem_layout
+    : Error<"memory layout for cooperative matrix load/store should be "
+            "CLK_COOPERATIVE_MATRIX_LAYOUT_ROW_MAJOR or "
+            "CLK_COOPERATIVE_MATRIX_LAYOUT_COLUMN_MAJOR">;
+
+def err_invalid_coopmat_arg
+    : Error<"argument must be a valid cooperative matrix">;
+
+def err_invalid_coopmat_matrix_operand_type
+    : Error<"fourth argument of 'coop_mat_mulAdd' must have enum or integer type">;
+
+def err_invalid_coopmat_use : Error<"argument of cooperative matrix must have '%0' use">;
+
+def err_invalid_coopmat_element_type
+    : Error<"cooperative matrix element type %0 is invalid">;
+
+def err_coopmat_shapes_incompatible
+    : Error<"cooperative matrix types with incompatible shapes">;
+
+def err_unsupported_coopmat_binary_operator
+    : Error<"unsupported cooperative matrix binary operator">;
+
+def err_unsupported_coopmat_scalar_operator
+    : Error<"unsupported cooperative matrix scalar operator">;
+
+def err_incompatible_coopmat_types
+    : Error<"incompatible cooperative matrix types">;
+
+def err_invalid_coopmat_builtin_arg
+    : Error<"invalid argument of cooperative matrix builtin">;
+
+def err_invalid_coopmat_address_of
+    : Error<"cannot take the address of a cooperative matrix">;
+
 // MIG routine annotations.
 def warn_mig_server_routine_does_not_return_kern_return_t : Warning<
   "'mig_server_routine' attribute only applies to routines that return a kern_return_t">,
@@ -12493,6 +12614,10 @@ def warn_omp_flatten_omitted_depth : Warning<
 def note_omp_flatten_insert_depth : Note<
   "add 'depth(2)' to make it explicit that only the two outermost loops are "
   "flattened and to silence this warning">;
+def err_omp_atomic_memscope_size : Error<
+  "'memscope(%0)' on '#pragma omp atomic' requires the atomically accessed "
+  "storage to be 8, 16, 32 or 64 bits wide, but %1 is %2 bits; "
+  "use 'memscope(cgroup)'">;
 def err_omp_clause_not_supported_yet : Error<
   "'%0' clause is not yet supported on '#pragma omp %1' directive">;
 def err_omp_not_for : Error<
@@ -14109,7 +14234,7 @@ def err_bounds_safety_nullable_dynamic_count_nonnullable : Error<
 
 def warn_bounds_safety_single_bitcast_lose_bounds : Warning<
   "casting %0 to %1 creates a '%select{__indexable|__bidi_indexable}2' pointer "
-  "%select{with bounds containing only one %3|with zero length due to %3 having unknown size)}4">,
+  "%select{with bounds containing only one %3|with zero length due to %3 having unknown size}4">,
   InGroup<BoundsSafetyConvertSingleToIndexableBoundsTruncated>;
 
 def note_bounds_safety_single_bitcast_lose_bounds_keep_bound : Note<
@@ -14463,6 +14588,17 @@ def err_bounds_safety_forge_bidi_size_type : Error<
 def err_bounds_safety_forge_negative : Error<
   "negative %select{address|size}0 argument to '__unsafe_forge_"
   "%select{bidi_indexable|single|terminated_by}1'">;
+
+def warn_bounds_safety_unsafe_forge : Warning<
+  "use of '__unsafe_forge_%enum_select<BoundsSafetyForgeKind>{"
+  "%BidiIndexable{bidi_indexable}|%Single{single}|"
+  "%TerminatedBy{terminated_by}|%NullTerminated{null_terminated}}0' is "
+  "unsafe">, InGroup<BoundsSafetyUnsafeForges>, DefaultIgnore;
+def warn_bounds_safety_unsafe_forge_sdk : Warning<
+  "use of '__unsafe_forge_%select{bidi_indexable|single|terminated_by|"
+  "null_terminated}0' is "
+  "unsafe">, InGroup<BoundsSafetyUnsafeForgesSdk>, DefaultIgnore,
+  ShowInSystemHeader;
 
 def err_bounds_safety_abi_ptr_attr_invalid : Error<
   "%0 cannot be set as a default pointer attribute">;
@@ -14838,13 +14974,6 @@ def warn_preserve_access_index_enumerator_not_relocated : Warning<
   "enumerator %0 is not relocated where a constant is required, although %1 "
   "has the 'preserve_access_index' attribute">,
   InGroup<BPFEnumNotRelocated>, DefaultError;
-def note_preserve_enum_value_not_const : Note<
-  "an explicit '__builtin_preserve_enum_value' call is relocated at load time, "
-  "so it is not a constant">;
-def note_preserve_enum_value_case_attr : Note<
-  "a case label with an enumerator of an enum with the "
-  "'preserve_access_index' attribute is relocated, and compared like an 'if' "
-  "condition before the switch">;
 
 def err_bit_cast_non_trivially_copyable : Error<
   "'__builtin_bit_cast' %select{source|destination}0 type must be trivially copyable">;
@@ -15105,11 +15234,14 @@ def err_hlsl_semantic_invalid_type
             "%select{scalar|scalar or vector of up to %2 components|vector of %2 components}1 of "
             "%select{16 or 32 bit integer|32 bit integer|"
             "16 or 32 bit floating-point|16 or 32 bit unsigned integer|"
-            "32 bit unsigned integer|bool or 32 bit integer}3 type "
+            "32 bit unsigned integer|bool or 32 bit integer|"
+            "32 bit floating-point}3 type "
             "(was %4)">;
 def err_hlsl_init_priority_unsupported : Error<
   "initializer priorities are not supported in HLSL">;
 def err_hlsl_semantic_index_overlap : Error<"semantic index overlap %0">;
+def err_hlsl_semantic_mutually_exclusive
+    : Error<"semantics '%0' and '%1' are mutually exclusive in %2 shader %3">;
 def err_hlsl_semantic_unsupported_iotype_for_stage
     : Error<"semantic %0 is not supported in %1 shader %2">;
 def err_hlsl_semantic_in_wrong_shader_model
@@ -15158,9 +15290,9 @@ def err_hlsl_rootsignature_entry: Error<
 def err_hlsl_operator_unsupported : Error<
   "the '%select{&|*|->}0' operator is unsupported in HLSL">;
 
-def warn_hlsl_groupshared_202x : Warning<
-  "support for groupshared parameter annotation not added until HLSL 202x">,
-  InGroup<HLSLAvailability>;
+def ext_hlsl_groupshared_202x : ExtWarn<
+  "'groupshared' parameter annotation is an HLSL 202x extension">,
+  InGroup<HLSL202x>;
 def warn_hlsl_groupshared_inout : Warning<
   "passing groupshared variable to a parameter annotated with inout. "
   "See 'groupshared' parameter annotation added in 202x">,

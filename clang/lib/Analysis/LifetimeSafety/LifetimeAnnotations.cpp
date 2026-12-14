@@ -116,9 +116,29 @@ static bool canCarryBorrow(QualType T) {
          !getSafeCXXContainedView(T).isNull();
 }
 
+bool isSourceLocationStaticName(const FunctionDecl *FD) {
+  const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
+  const CXXRecordDecl *RD = MD ? MD->getParent() : nullptr;
+  return MD && MD->getIdentifier() &&
+         (MD->getName() == "file_name" || MD->getName() == "function_name") &&
+         RD->getIdentifier() && RD->getName() == "source_location" &&
+         isInStd(RD);
+}
+
+bool returnsRefToOwnClass(const CXXMethodDecl *MD) {
+  if (!MD)
+    return false;
+  QualType R = MD->getReturnType();
+  if (!R->isReferenceType() && !R->isPointerType())
+    return false;
+  const auto *RD = R->getPointeeType()->getAsCXXRecordDecl();
+  return RD && RD->getCanonicalDecl() == MD->getParent()->getCanonicalDecl();
+}
+
 bool safeCXXElidedLifetimeBound(const FunctionDecl *FD) {
   if (!FD || !FD->getASTContext().getLangOpts().SafeCXX ||
-      isa<CXXConstructorDecl>(FD) || !canCarryBorrow(FD->getReturnType()))
+      isa<CXXConstructorDecl>(FD) || !canCarryBorrow(FD->getReturnType()) ||
+      isSourceLocationStaticName(FD))
     return false;
   // A std container of views handing out an element by value (value_or)
   // gives what the elements borrow, not a borrow of the container: the
@@ -191,10 +211,13 @@ bool implicitObjectParamIsLifetimeBound(const FunctionDecl *FD) {
     });
   // A library function object (std::ranges::next, std::ranges::find) holds
   // nothing: its result comes from the arguments, not from the object.
+  // Nor does a lambda with no captures, so neither its call operator's
+  // result nor its conversion to a function pointer can point into it.
   if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(FD);
       MD && MD->isInstance() && safeCXXElidedLifetimeBound(FD) &&
       !(MD->getOverloadedOperator() == OO_Call &&
-        isInStlNamespace(MD->getParent())))
+        isInStlNamespace(MD->getParent())) &&
+      !(MD->getParent()->isLambda() && MD->getParent()->capture_size() == 0))
     return true;
   return isNormalAssignmentOperator(FD);
 }
@@ -1056,8 +1079,6 @@ bool isSafeCXXRangeForAccessor(const CXXMethodDecl &MD) {
 
 bool isInvalidationMethod(const CXXMethodDecl &MD) {
   const CXXRecordDecl *RD = MD.getParent();
-  if (!isInStlNamespace(RD))
-    return false;
 
   // `pop_back` is excluded: it only invalidates references to the removed
   // element, not to other elements.
@@ -1139,7 +1160,8 @@ bool isInvalidationMethod(const CXXMethodDecl &MD) {
           .Case("unique_ptr", &UniquePtr)
           .Default(nullptr);
 
-  if (!InvalidatingMethods)
+  // Check the record name before the namespace, which walks the DeclContexts.
+  if (!InvalidatingMethods || !isInStlNamespace(RD))
     return false;
 
   // Handle Operators via OverloadedOperatorKind
@@ -1167,7 +1189,7 @@ bool isInvalidationMethod(const CXXMethodDecl &MD) {
 bool destructsFirstArg(const FunctionDecl &FD) {
   if (isa<CXXDestructorDecl>(FD))
     return true;
-  return isInStlNamespace(&FD) && getName(FD) == "destroy_at";
+  return getName(FD) == "destroy_at" && isInStlNamespace(&FD);
 }
 
 /// The C library's allocator by name. getBuiltinID() is 0 under -fno-builtin
@@ -1219,10 +1241,11 @@ bool isFreeingFunction(const FunctionDecl &FD) {
 }
 
 bool isStdCallableWrapperType(const CXXRecordDecl *RD) {
-  if (!RD || !isInStlNamespace(RD))
+  if (!RD)
     return false;
   StringRef Name = getName(*RD);
-  return Name == "function" || Name == "move_only_function";
+  return (Name == "function" || Name == "move_only_function") &&
+         isInStlNamespace(RD);
 }
 
 

@@ -1,0 +1,5 @@
+# Accept cases Safe C++ refuses today. Delete a line when its case passes; matrix.ts --check fails until you do.
+# `const auto &r = (o = x);` on a local view, then using r: the checker counts the assignment as a call that may
+# free what the view holds, and its result as a reference into that, though assigning a view frees nothing.
+span<int>::operator=(const span<int> &) accept
+string_view::operator=(const std::string_view &) accept

@@ -19,6 +19,7 @@ def Implicit : DiagGroup<"implicit", [
 def ODR : DiagGroup<"odr">;
 def : DiagGroup<"abi">;
 def : DiagGroup<"gnu-empty-initializer">; // Now a C extension, not GNU.
+def : DiagGroup<"gcc-install-dir-libstdcxx">;
 def AbsoluteValue : DiagGroup<"absolute-value">;
 def MisspelledAssumption : DiagGroup<"misspelled-assumption">;
 def UnknownAssumption : DiagGroup<"unknown-assumption">;
@@ -818,6 +819,29 @@ def LifetimeSafetyAll : DiagGroup<"lifetime-safety-all",
 Turns on all the warnings in the lifetime-safety umbrella.
   }];
 }
+
+// Groups for the type-ownership analyses.
+def TypeOwnershipAnnotationMismatch
+    : DiagGroup<"type-ownership-annotation-mismatch">;
+def TypeOwnershipFailedToInfer
+    : DiagGroup<"type-ownership-failed-to-infer">;
+def TypeOwnershipMalformedAnnotation
+    : DiagGroup<"type-ownership-malformed-annotation">;
+def TypeOwnershipSuggestTriviallySelfContained
+    : DiagGroup<"type-ownership-suggest-trivially-self-contained">;
+def TypeOwnershipSuggestSelfContained
+    : DiagGroup<"type-ownership-suggest-self-contained">;
+def TypeOwnershipSuggestView
+    : DiagGroup<"type-ownership-suggest-view">;
+def TypeOwnershipSuggestions
+    : DiagGroup<"type-ownership-suggestions",
+                [TypeOwnershipSuggestTriviallySelfContained,
+                 TypeOwnershipSuggestSelfContained,
+                 TypeOwnershipSuggestView]>;
+def TypeOwnership
+    : DiagGroup<"type-ownership", [TypeOwnershipAnnotationMismatch,
+                                   TypeOwnershipFailedToInfer,
+                                   TypeOwnershipMalformedAnnotation]>;
 
 def DistributedObjectModifiers : DiagGroup<"distributed-object-modifiers">;
 def DllexportExplicitInstantiationDecl : DiagGroup<"dllexport-explicit-instantiation-decl">;
@@ -1994,6 +2018,13 @@ def BoundsSafetyCountAttrArithConstantCount :
   DiagGroup<"bounds-safety-externally-counted-ptr-arith-constant-count">;
 def BoundsSafetyLegacyChecksEnabled :
   DiagGroup<"bounds-safety-legacy-checks-enabled">;
+// Warnings that identify unsafe constructs in adopted code.
+def BoundsSafetyUnsafeForges : DiagGroup<"bounds-safety-unsafe-forges">;
+def BoundsSafetyUnsafeForgesSdk : DiagGroup<"bounds-safety-unsafe-forges-sdk">;
+def BoundsSafetyUnsafe : DiagGroup<"bounds-safety-unsafe",
+                                   [BoundsSafetyUnsafeForges]>;
+def BoundsSafetyUnsafeSdk : DiagGroup<"bounds-safety-unsafe-sdk",
+                                      [BoundsSafetyUnsafeForgesSdk]>;
 // TO_UPSTREAM(BoundsSafety) OFF
 
 // -fbounds-safety and bounds annotation related warnings
@@ -2006,7 +2037,9 @@ def CrossTURemarks : DiagGroup<"ctu-remarks">;
 
 def CTADMaybeUnsupported : DiagGroup<"ctad-maybe-unsupported">;
 
-def FortifySource : DiagGroup<"fortify-source", [FormatOverflow, FormatTruncation]>;
+def FortifySource : DiagGroup<"fortify-source",
+                              [FormatOverflow, FormatTruncation],
+                              FortifySourceDocs>;
 
 def OverflowBehaviorAttributeIgnored
     : DiagGroup<"overflow-behavior-attribute-ignored">;
