@@ -1,0 +1,72 @@
+#!/bin/bash
+# Every Safe C gate, against one built compiler, with one line per gate. Exits non-zero if any gate fails.
+#   clang/utils/safe-c/check-all.sh            all gates
+#   clang/utils/safe-c/check-all.sh lit docs   only the gates named
+# SAFEC=path/to/clang picks the compiler (default build.noindex/bin/clang); the lit gate uses that build's llvm-lit.
+R=$(cd "$(dirname "$0")/../../.." && pwd); cd "$R" || exit 1
+export SAFEC=${SAFEC:-$R/build.noindex/bin/clang}; export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path 2>/dev/null)}
+B=$(dirname "$(dirname "$SAFEC")")
+LOG=$(mktemp -d); fails=0
+
+# name | command. Each command's last line of output is shown; its exit status decides pass or fail.
+GATES=(
+  # Every Safe C / Safe C++ test at any depth (CIR/CodeGen, SemaCXX, Headers, APINotes too), by name or by
+  # the flag on its RUN line; lit-tests.sh fails when it finds fewer than exist today.
+  "lit|T=\$(bash clang/utils/safe-c/lit-tests.sh) && $B/bin/llvm-lit -s \$T clang/test/Sema/LifetimeSafety clang/test/BoundsSafety"
+  "headers|cmp clang/lib/Headers/safec.h safe-c-std/safec.h && echo 'safec.h: both copies identical' && bun clang/utils/safe-c/libc/apinotes-sync.ts"
+  "libc|bash clang/utils/safe-c/libc/check.sh"
+  "misuse|bash safe-c-std/misuse/check.sh"
+  "docs|bun clang/utils/safe-c/gen-readme.ts --check && bun clang/utils/safe-c/docs-check.ts"
+  "corpus|bun clang/utils/safe-c/corpus/check.ts"
+  # The same programs against glibc's headers, which say nothing about sizes (issues 5 to 7).
+  # The corpus against libcs whose headers say nothing about sizes, by Ubuntu's packages (libc-headers.sh).
+  "glibc|bun clang/utils/safe-c/corpus/check.ts --libc=glibc"
+  "musl|bun clang/utils/safe-c/corpus/check.ts --libc=musl"
+  "picolibc|bun clang/utils/safe-c/corpus/check.ts --libc=picolibc"
+  # On Linux, natively: what glibc accepts and macOS rejects, and every accepted program, run under ASan.
+  "linux|bun clang/utils/safe-c/corpus/check.ts --linux --audit"
+  "holes|bash clang/utils/safe-c/holes/check.sh"
+  # 200 random programs on fixed seeds (fuzz.sh fails on a hole, and when nearly nothing compiles: the
+  # generator rotted unnoticed once, when the language changed and no gate ran it).
+  "fuzz|FUZZ_OUT=\$(mktemp -d) bash clang/utils/safe-c/fuzz/fuzz.sh 1000 200 gate"
+  "cve|bash clang/utils/safe-c/cve/run.sh"
+  "ports|bash safe-c-notes/ports/test-ports.sh"
+  "types|bash safe-c-types/check.sh"
+  "races|bash clang/utils/safe-c/races/check.sh"
+  "std|bash safe-c-std/tests/run.sh"
+  "everyday|bash clang/utils/safe-c/everyday/check.sh"
+  "migrate|bash clang/utils/safe-c/migrate/check.sh"
+  "lean|bash safe-c-lean/check.sh"
+  # Safe C++: every bad/ program rejected, good/ compiles, trap/ builds and traps; then the member matrix (no hole,
+  # no wrong lifetime error on a std member beyond known-wrong-errors.txt).
+  "cxx|CXX=$B/bin/clang++ bash clang/utils/safe-cxx/spike/run.sh && SAFECXX=$B/bin/clang++ bun clang/utils/safe-cxx/matrix/matrix.ts --check"
+  # Safe C++ across files: disagreeing declarations fail to link or stop at startup.
+  "cxxlink|CXX=$B/bin/clang++ bash clang/utils/safe-cxx/link/check.sh"
+  # The Safe C++ hole judges still call a known race and a known UBSan error a HOLE (plain clang++ as the checker).
+  "cxxjudge|bash clang/utils/safe-cxx/holes/selftest.sh"
+)
+
+want=" $* "
+# A misspelled gate name would run nothing and exit 0.
+for w in "$@"; do
+  known=0; for g in "${GATES[@]}"; do [ "${g%%|*}" = "$w" ] && known=1; done
+  [ $known = 1 ] || { echo "no gate named '$w'"; exit 2; }
+done
+# The gates that run on Linux so far (the others call xcrun, libgmalloc or the macOS SDK).
+LINUX_GATES="linux"
+printf '%-8s %-6s %6s  %s\n' gate result secs "last line"
+for g in "${GATES[@]}"; do
+  name=${g%%|*}; cmd=${g#*|}
+  [ $# -gt 0 ] && [[ "$want" != *" $name "* ]] && continue
+  # With no names: the gates for this platform. The others are listed, so a skipped gate is never silent.
+  if [ $# = 0 ] && { { [ "$(uname)" = Darwin ] && [ "$name" = linux ]; } || { [ "$(uname)" != Darwin ] && [[ " $LINUX_GATES " != *" $name "* ]]; }; }; then
+    printf '%-8s %-6s %6s  %s\n' "$name" skip - "not on $(uname)"; continue
+  fi
+  t0=$(date +%s)
+  bash -c "$cmd" >"$LOG/$name" 2>&1; rc=$?
+  t=$(( $(date +%s) - t0 ))
+  [ $rc = 0 ] && res=pass || { res=FAIL; fails=$((fails + 1)); [ -n "$CI" ] && cat "$LOG/$name"; }
+  printf '%-8s %-6s %6s  %s\n' "$name" "$res" "$t" "$(grep -v '^\s*$' "$LOG/$name" | tail -1 | cut -c1-110)"
+done
+[ $fails -gt 0 ] && echo "$fails gate(s) failed; full output in $LOG"
+exit $((fails > 0))
