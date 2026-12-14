@@ -1,0 +1,95 @@
+// M2 rules 3, 5 and 15: an owned field is given only pointers it may free,
+// is freed only after moving it out with _Take, and a struct holding
+// one is not copied (both copies would free it). The control run (no
+// -safe-c-ownership) accepts everything except the misuse of _Take,
+// which is checked whenever the builtin is used.
+// RUN: %clang_cc1 -fsyntax-only -fsafe-c -fbounds-safety -fnullability-safety \
+// RUN:   -fnullability-default=nonnull -include safec.h -verify %s
+// RUN: %clang_cc1 -fsyntax-only -fsafe-c -fbounds-safety -fnullability-safety \
+// RUN:   -fnullability-default=nonnull -include safec.h -verify=off %s
+
+typedef __SIZE_TYPE__ size_t;
+void *_Nullable malloc(size_t);
+void free(void *_Nullable);
+
+struct node { int v; struct node *_Nullable _Owned next; };
+struct list { struct node *_Nullable _Owned head; size_t len; };
+_Thread_local struct node *_Nullable _Owned spare;
+
+void push(struct list * l, struct node *_Nullable _Owned n) {
+  if (!n)
+    return;
+  n->next = _Take(l->head);
+  l->head = n;
+}
+
+void bad_stores(struct list * l, struct node *borrowed) {
+  struct node *_Nullable fresh = malloc(sizeof(struct node));
+  l->head = fresh;
+  l->head = borrowed;
+  struct node *_Nullable h = l->head;
+  if (h)
+    h->next = l->head;
+  spare = _Take(l->head);
+}
+
+void frees(struct list * l) {
+  free(l->head);
+  free(spare);
+  free(_Take(l->head));
+  free(_Take(spare));
+}
+
+struct list make(void) {
+  struct list l = {0, 0};
+  return l; // ok: returning a local moves it
+}
+
+void copies(struct list *a) {
+  struct list b = *a;
+  (void)b;
+  struct list c = make(); // ok: a call result is not a copy
+  (void)c;
+}
+
+struct counted { int *_Nullable _Owned __counted_by(n) data; size_t n; };
+void counted_take(struct counted * c) { free(_Take(c->data)); }
+
+struct nn { int *_Owned p; };
+void take_nonnull(struct nn *x) {
+  (void)_Take(x->p); // expected-error {{'_Take' leaves null behind, so 'p' must be declared '_Nullable'}}
+  // off-error@-1 {{'_Take' leaves null behind}}
+}
+
+// Only named locals are followed by the lifetime analysis: an allocation in
+// an array element or behind a pointer needs an owned place, and is freed
+// only after moving it out.
+void arrays(void) {
+  int *_Nullable arr[2] = {0, 0};
+  arr[0] = malloc(sizeof(int));
+  free(arr[0]);
+  int *_Owned _Nullable own[2] = {0, 0};
+  own[0] = malloc(sizeof(int));
+  free(_Take(own[0]));
+}
+void destroy(int *_Nullable *pp) {
+  free(*pp);
+}
+void destroy_owned(int *_Owned _Nullable * pp) { free(_Take(*pp)); }
+void destroy_borrowed(int *_Nullable * pp) {
+  free(_Take(*pp));
+}
+
+// fopen's result is owned (fclose frees it), and a compound literal is a new
+// object, not a copy of an owning struct.
+typedef struct FILE_ FILE;
+FILE *_Nullable fopen(const char *path, const char *mode);
+struct reader { FILE *_Owned _Nullable f; struct list items; };
+void open_reader(struct reader * r) {
+  r->f = fopen("x", "r");
+  r->items = (struct list){0, 0};
+}
+// The file has ordinary errors: the flow checks skip the bodies that hold them and say so.
+// expected-note@* {{1 function body with errors was not checked for nullable pointers, locks or lifetimes}}
+// The file has ordinary errors: the flow checks skip the bodies that hold them and say so.
+// off-note@* {{1 function body with errors was not checked for nullable pointers, locks or lifetimes}}
