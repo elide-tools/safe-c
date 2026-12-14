@@ -84,17 +84,16 @@ public:
         malloc_size, 8, lldb::ePermissionsReadable | lldb::ePermissionsWritable,
         IRMemoryMap::eAllocationPolicyMirror, zero_memory, &used_policy);
     if (!address_or_error) {
-      err = Status::FromErrorStringWithFormat(
-          "couldn't allocate a memory area to store %s: %s",
-          m_persistent_variable_sp->GetName().GetCString(),
-          toString(address_or_error.takeError()).c_str());
+      err = Status::FromErrorStringWithFormatv(
+          "couldn't allocate a memory area to store {0}: {1}",
+          m_persistent_variable_sp->GetName(),
+          toString(address_or_error.takeError()));
       return;
     }
     lldb::addr_t mem = *address_or_error;
 
-    LLDB_LOGF(
-        log, "Allocated 0x%" PRIx64 "bytes for %s (0x%" PRIx64 ") successfully",
-        malloc_size, m_persistent_variable_sp->GetName().GetCString(), mem);
+    LLDB_LOG(log, "Allocated {0:x}bytes for {1} ({2:x}) successfully",
+             malloc_size, m_persistent_variable_sp->GetName(), mem);
 
     // Put the location of the spare memory into the live data of the
     // ValueObject.
@@ -102,7 +101,7 @@ public:
     m_persistent_variable_sp->m_live_sp = ValueObjectConstResult::Create(
         map.GetBestExecutionContextScope(),
         m_persistent_variable_sp->GetCompilerType(),
-        m_persistent_variable_sp->GetName(), mem, eAddressTypeLoad,
+        m_persistent_variable_sp->GetName().str(), mem, eAddressTypeLoad,
         map.GetAddressByteSize());
 
     if (used_policy == IRMemoryMap::eAllocationPolicyMirror) {
@@ -153,10 +152,9 @@ public:
     live_valobj_sp.reset();
 
     if (!deallocate_error.Success()) {
-      err = Status::FromErrorStringWithFormat(
-          "couldn't deallocate memory for %s: %s",
-          m_persistent_variable_sp->GetName().GetCString(),
-          deallocate_error.AsCString());
+      err = Status::FromErrorStringWithFormatv(
+          "couldn't deallocate memory for {0}: {1}",
+          m_persistent_variable_sp->GetName(), deallocate_error.AsCString());
     }
   }
 
@@ -244,17 +242,18 @@ public:
         map.ReadPointerFromMemory(&location, load_addr, read_error);
 
         if (!read_error.Success()) {
-          err = Status::FromErrorStringWithFormat(
-              "couldn't read the address of program-allocated variable %s: %s",
-              m_persistent_variable_sp->GetName().GetCString(),
-              read_error.AsCString());
+          err = Status::FromErrorStringWithFormatv(
+              "couldn't read the address of program-allocated variable {0}: "
+              "{1}",
+              m_persistent_variable_sp->GetName(), read_error.AsCString());
           return;
         }
 
         m_persistent_variable_sp->m_live_sp = ValueObjectConstResult::Create(
             map.GetBestExecutionContextScope(),
             m_persistent_variable_sp->GetCompilerType(),
-            m_persistent_variable_sp->GetName(), location, eAddressTypeLoad,
+            m_persistent_variable_sp->GetName().str(), location,
+            eAddressTypeLoad,
             llvm::expectedToOptional(m_persistent_variable_sp->GetByteSize())
                 .value_or(0));
 
@@ -276,9 +275,9 @@ public:
       }
 
       if (!live_valobj_sp) {
-        err = Status::FromErrorStringWithFormat(
-            "couldn't find the memory area used to store %s",
-            m_persistent_variable_sp->GetName().GetCString());
+        err = Status::FromErrorStringWithFormatv(
+            "couldn't find the memory area used to store {0}",
+            m_persistent_variable_sp->GetName());
         return;
       }
 
@@ -286,9 +285,9 @@ public:
 
       if (live_valobj_sp->GetValue().GetValueAddressType() !=
           eAddressTypeLoad) {
-        err = Status::FromErrorStringWithFormat(
-            "the address of the memory area for %s is in an incorrect format",
-            m_persistent_variable_sp->GetName().GetCString());
+        err = Status::FromErrorStringWithFormatv(
+            "the address of the memory area for {0} is in an incorrect format",
+            m_persistent_variable_sp->GetName());
         return;
       }
 
@@ -296,12 +295,11 @@ public:
               ExpressionVariable::EVNeedsFreezeDry ||
           m_persistent_variable_sp->m_flags &
               ExpressionVariable::EVKeepInTarget) {
-        LLDB_LOGF(log, "Dematerializing %s from 0x%" PRIx64 " (size = %llu)",
-                  m_persistent_variable_sp->GetName().GetCString(),
-                  (uint64_t)mem,
-                  (unsigned long long)llvm::expectedToOptional(
-                      m_persistent_variable_sp->GetByteSize())
-                      .value_or(0));
+        LLDB_LOG(
+            log, "Dematerializing {0} from {1:x} (size = {2})",
+            m_persistent_variable_sp->GetName(), mem,
+            llvm::expectedToOptional(m_persistent_variable_sp->GetByteSize())
+                .value_or(0));
 
         // Read the contents of the spare memory area
 
@@ -316,10 +314,9 @@ public:
             read_error);
 
         if (!read_error.Success()) {
-          err = Status::FromErrorStringWithFormat(
-              "couldn't read the contents of %s from memory: %s",
-              m_persistent_variable_sp->GetName().GetCString(),
-              read_error.AsCString());
+          err = Status::FromErrorStringWithFormatv(
+              "couldn't read the contents of {0} from memory: {1}",
+              m_persistent_variable_sp->GetName(), read_error.AsCString());
           return;
         }
         m_persistent_variable_sp->m_flags &=
@@ -541,17 +538,6 @@ public:
         Status extract_error;
         valobj_sp->GetData(data, extract_error);
         if (!extract_error.Success()) {
-          if (valobj_type.GetMinimumLanguage() == lldb::eLanguageTypeSwift) {
-            auto size_or_err = valobj_type.GetByteSize(frame_sp.get());
-            if (!size_or_err) {
-              err = Status::FromError(size_or_err.takeError());
-              return;
-            }
-            if (*size_or_err == 0) {
-              // We don't need to materialize empty structs in Swift.
-              return;
-            }
-          }
           err = Status::FromErrorStringWithFormatv(
               "couldn't get the value of {0}: {1}", GetName(),
               extract_error.AsCString());
@@ -661,12 +647,6 @@ public:
         return;
       }
 
-      // In the case where the value is of Swift generic type, resolve its
-      // dynamic type, because we may
-      // need to unbox the target.
-
-      CompilerType valobj_type = valobj_sp->GetCompilerType();
-
       lldb_private::DataExtractor data;
 
       Status extract_error;
@@ -677,17 +657,6 @@ public:
           extract_error);
 
       if (!extract_error.Success()) {
-        if (valobj_type.GetMinimumLanguage() == lldb::eLanguageTypeSwift) {
-          auto size_or_err = valobj_type.GetByteSize(frame_sp.get());
-          if (!size_or_err) {
-            err = Status::FromError(size_or_err.takeError());
-            return;
-          }
-          if (*size_or_err == 0)
-            // We don't need to dematerialize empty structs in Swift.
-            return;
-        }
-
         err = Status::FromErrorStringWithFormatv(
             "couldn't get the data for variable {0}", GetName());
         return;
@@ -1106,7 +1075,7 @@ public:
       return;
     }
 
-    ConstString name = m_delegate
+    std::string name = m_delegate
                            ? m_delegate->GetName()
                            : persistent_state->GetNextPersistentVariableName();
 

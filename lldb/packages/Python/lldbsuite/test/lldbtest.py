@@ -1659,7 +1659,9 @@ class Base(unittest.TestCase):
         return False
 
     def getVariant(self, variant_name):
-        method = getattr(self, self.testMethodName)
+        # Use unittest's `_testMethodName` rather than `testMethodName`, which
+        # is only set in `setUp` (and so is missing for skipped tests).
+        method = getattr(self, self._testMethodName)
         return getattr(method, variant_name, None)
 
     def getDebugInfo(self):
@@ -1684,6 +1686,11 @@ class Base(unittest.TestCase):
         if self.isEmbeddedSwift() and mangled_name.startswith("$s"):
             return "$e" + mangled_name[2:]
         return mangled_name
+
+    def is_clike_typesystem_enabled(self):
+        variant = self.getVariant("typesystem_clike")
+        assert variant is not None, "test is not expanded along typesystem_clike"
+        return variant == "clike"
 
     def build(
         self,
@@ -2149,8 +2156,6 @@ def _expand_test_variants(attrname, methods, variant, xfail_fns, skip_fns):
 
     For each matching method and each enabled value in *variant*, a new
     wrapper method is created with the value name appended
-    (`method_name + "_" + value_name`).  The wrapper delegates to the original
-    method, carries the variant attribute, and is optionally wrapped with
     `unittest.expectedFailure` or `unittest.skip` based on predicates
     found in *xfail_fns* / *skip_fns*.
 
@@ -2180,7 +2185,7 @@ def _expand_test_variants(attrname, methods, variant, xfail_fns, skip_fns):
         for value_name in variant.get_enabled_values(method):
             if _is_excluded_variant_combination(method, variant.name, value_name):
                 continue
-            new_name = method_name + "_" + value_name
+            new_name = method_name + "_" + value_name.replace("-", "_")
 
             @decorators.add_test_categories([value_name])
             @wraps(method)
@@ -2258,6 +2263,33 @@ _test_variants = [
 ]
 
 
+def _is_typesystem_clike_test(test_method):
+    """Expand methods opted in via @add_test_categories(["typesystem-clike"])
+    or that have a clike_typesystem skipIf/expectedFailureAll decorator."""
+    return (
+        "typesystem-clike" in getattr(test_method, "categories", [])
+        or "typesystem_clike" in getattr(test_method, "__variant_xfail__", {})
+        or "typesystem_clike" in getattr(test_method, "__variant_skip__", {})
+    )
+
+
+def _apply_typesystem_clike_setting(test_instance, value):
+    test_instance.runCmd(
+        "settings set symbols.experimental.enable-typesystem-clike %s"
+        % ("true" if value == "clike" else "false")
+    )
+
+
+_test_variants.append(
+    TestVariant(
+        name="typesystem_clike",
+        values={"clike": True, "typesystem-clang": True},
+        predicate=_is_typesystem_clike_test,
+        setup_fn=_apply_typesystem_clike_setting,
+    )
+)
+
+
 # Variant value combinations that should never be generated. Each entry maps
 # `variant_name -> value`; a method copy is dropped when its already-set
 # variant attributes plus the new value being added match every key in the
@@ -2309,16 +2341,17 @@ class LLDBTestCaseFactory(type):
 
         newattrs = {}
         for attrname, attrvalue in attrs.items():
-            if attrname.startswith("test") and not getattr(
-                attrvalue, "__no_debug_info_test__", False
-            ):
+            if attrname.startswith("test"):
                 # Track only the entries created by THIS attrname so that
                 # variant expansion doesn't accidentally double-expand entries
                 # from a sibling test method whose name happens to be a strict
                 # prefix of attrname (e.g. test_foo vs test_foo_bar).
                 this_attr_entries = {}
-                # Create debug info variants unless NO_DEBUG_INFO_TESTCASE
-                if not original_testcase.NO_DEBUG_INFO_TESTCASE:
+                # Create debug info variants unless NO_DEBUG_INFO_TESTCASE or
+                # @no_debug_info_test. Other _test_variants axes still apply.
+                if not original_testcase.NO_DEBUG_INFO_TESTCASE and not getattr(
+                    attrvalue, "__no_debug_info_test__", False
+                ):
                     # If any debug info categories were explicitly tagged, assume that list to be
                     # authoritative.  If none were specified, try with all debug info formats.
                     test_method_categories = set(getattr(attrvalue, "categories", []))

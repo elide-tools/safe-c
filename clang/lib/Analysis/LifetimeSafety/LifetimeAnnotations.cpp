@@ -1079,8 +1079,6 @@ bool isSafeCXXRangeForAccessor(const CXXMethodDecl &MD) {
 
 bool isInvalidationMethod(const CXXMethodDecl &MD) {
   const CXXRecordDecl *RD = MD.getParent();
-  if (!isInStlNamespace(RD))
-    return false;
 
   // `pop_back` is excluded: it only invalidates references to the removed
   // element, not to other elements.
@@ -1162,7 +1160,8 @@ bool isInvalidationMethod(const CXXMethodDecl &MD) {
           .Case("unique_ptr", &UniquePtr)
           .Default(nullptr);
 
-  if (!InvalidatingMethods)
+  // Check the record name before the namespace, which walks the DeclContexts.
+  if (!InvalidatingMethods || !isInStlNamespace(RD))
     return false;
 
   // Handle Operators via OverloadedOperatorKind
@@ -1190,7 +1189,7 @@ bool isInvalidationMethod(const CXXMethodDecl &MD) {
 bool destructsFirstArg(const FunctionDecl &FD) {
   if (isa<CXXDestructorDecl>(FD))
     return true;
-  return isInStlNamespace(&FD) && getName(FD) == "destroy_at";
+  return getName(FD) == "destroy_at" && isInStlNamespace(&FD);
 }
 
 /// The C library's allocator by name. getBuiltinID() is 0 under -fno-builtin
@@ -1242,10 +1241,11 @@ bool isFreeingFunction(const FunctionDecl &FD) {
 }
 
 bool isStdCallableWrapperType(const CXXRecordDecl *RD) {
-  if (!RD || !isInStlNamespace(RD))
+  if (!RD)
     return false;
   StringRef Name = getName(*RD);
-  return Name == "function" || Name == "move_only_function";
+  return (Name == "function" || Name == "move_only_function") &&
+         isInStlNamespace(RD);
 }
 
 

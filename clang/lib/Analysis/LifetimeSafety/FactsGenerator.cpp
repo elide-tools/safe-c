@@ -1209,12 +1209,20 @@ void FactsGenerator::handleCXXCtorInitializer(const CXXCtorInitializer *CII) {
     killAndFlowOrigin(*FD, *CII->getInit());
     return;
   }
+  if (!(CII->isBaseInitializer() || CII->isDelegatingInitializer()))
+    return;
+  if (!AC.getASTContext().getLangOpts().SafeCXX) {
+    // A base or delegating initializer initializes the object itself.
+    // Example: `Derived(std::string s) : BaseView(s) {}`
+    if (OriginList *InitList = getOriginsList(*CII->getInit()))
+      CurrentBlockFacts.push_back(FactMgr.createFact<OriginFlowFact>(
+          (*FactMgr.getOriginMgr().getThisOrigins())->getOuterOriginID(),
+          InitList->getOuterOriginID(), /*KillDest=*/false));
+    return;
+  }
   // Safe C++: a base or delegated-to constructor may keep what it is given
   // (T9), and that part of *this outlives this constructor as a field does,
   // so a by-value parameter or a temporary may not escape through it either.
-  if (!AC.getASTContext().getLangOpts().SafeCXX ||
-      !(CII->isBaseInitializer() || CII->isDelegatingInitializer()))
-    return;
   auto ThisOrigins = FactMgr.getOriginMgr().getThisOrigins();
   OriginList *Src = getOriginsList(*CII->getInit());
   if (!ThisOrigins || !Src)
@@ -1247,10 +1255,18 @@ void FactsGenerator::VisitCXXMemberCallExpr(const CXXMemberCallExpr *MCE) {
   // Safe C++: v.operator=(t) is v = t and must rebind v's borrows. Through a
   // pointer (p->operator=(t), or operator=(t) in the class) Sema refuses it
   // for a view, as it does *p = t.
-  if (AC.getASTContext().getLangOpts().SafeCXX)
+  if (AC.getASTContext().getLangOpts().SafeCXX) {
     if (auto A = getAssignmentOperands(MCE);
         A && !A->ThroughPointer && handleAssignmentCall(MCE, A->Obj, A->Src))
       return;
+  } else if (const auto *ME = dyn_cast<MemberExpr>(MCE->getCallee());
+             ME && !ME->isArrow() &&
+             MCE->getMethodDecl()->getOverloadedOperator() == OO_Equal &&
+             handleAssignmentCall(MCE, MCE->getImplicitObjectArgument(),
+                                  MCE->getArg(0))) {
+    // `a.operator=(b)` is `a = b`.
+    return;
+  }
   handleFunctionCall(MCE, /*IsGslConstruction=*/false);
 }
 
@@ -1521,14 +1537,26 @@ void FactsGenerator::handleAssignment(const Expr *TargetExpr,
     return;
   }
   // Kill the old loans of the destination origin and flow the new loans
-  // from the source origin.
-  flow(LHSList->peelOuterOrigin(), RHSList, /*Kill=*/true);
+  // from the source origin. The LHS may have no value origins, e.g. a derived
+  // class that is not a GSL pointer calling its GSL pointer base's operator=.
+  OriginList *Dst = LHSList->peelOuterOrigin();
+  if (Dst && Dst->getLength() == RHSList->getLength())
+    flow(Dst, RHSList, /*Kill=*/true);
+  else if (Dst)
+    // A user-defined operator= may take another type, e.g. a GSL pointer
+    // assigned from `int **`. Like construction from a raw pointer, flow only
+    // the outermost origin.
+    CurrentBlockFacts.push_back(FactMgr.createFact<OriginFlowFact>(
+        Dst->getOuterOriginID(), RHSList->getOuterOriginID(), /*Kill=*/true));
 
-  // In C, assignment expressions are not GLValues, so the assignment result has
-  // the assigned value origins, not the LHS storage origin.
-  if (IsCMode)
-    LHSList = LHSList->peelOuterOrigin();
-  flow(getOriginsList(*TargetExpr), LHSList, /*Kill=*/true);
+  // A prvalue result (any assignment in C, or an operator= returning by value)
+  // has the assigned value origins, not the LHS storage origin. An operator=
+  // returning an unrelated type gets no origins from the LHS.
+  if (!TargetExpr->isGLValue())
+    LHSList = Dst;
+  if (OriginList *Result = getOriginsList(*TargetExpr);
+      Result && LHSList && Result->getLength() == LHSList->getLength())
+    flow(Result, LHSList, /*Kill=*/true);
   // Safe C++: a reference to a view variable holds a copy of what the view
   // borrowed when the reference was made, so `const string_view &r = sv;
   // sv = s;` would leave r borrowing the old source. Assigning the view ends
@@ -1642,6 +1670,7 @@ void FactsGenerator::VisitCXXOperatorCallExpr(const CXXOperatorCallExpr *OCE) {
   if (OCE->getOperator() == OO_Equal && OCE->getNumArgs() == 2 &&
       handleAssignmentCall(OCE, OCE->getArg(0), OCE->getArg(1)))
     return;
+
   handleFunctionCall(OCE);
 }
 
@@ -2509,19 +2538,25 @@ void FactsGenerator::handleImplicitObjectFieldUses(const Expr *Call,
   if (!ClassDecl)
     return;
 
-  const auto UseFields = [&](const CXXRecordDecl *RD) {
-    for (const auto *Field : RD->fields())
-      if (auto *FieldList = getOriginsList(*Field))
-        CurrentBlockFacts.push_back(
-            FactMgr.createFact<UseFact>(*Call, FieldList));
-  };
+  // Walking the fields visits every member declaration of the class and its
+  // bases, so do it once per class.
+  auto [It, Inserted] = ImplicitObjectFieldLists.try_emplace(ClassDecl);
+  llvm::SmallVectorImpl<OriginList *> &FieldLists = It->second;
+  if (Inserted) {
+    const auto CollectFields = [&](const CXXRecordDecl *RD) {
+      for (const auto *Field : RD->fields())
+        if (auto *FieldList = getOriginsList(*Field))
+          FieldLists.push_back(FieldList);
+    };
+    CollectFields(ClassDecl);
+    ClassDecl->forallBases([&](const CXXRecordDecl *Base) {
+      CollectFields(Base);
+      return true;
+    });
+  }
 
-  UseFields(ClassDecl);
-
-  ClassDecl->forallBases([&](const CXXRecordDecl *Base) {
-    UseFields(Base);
-    return true;
-  });
+  for (OriginList *FieldList : FieldLists)
+    CurrentBlockFacts.push_back(FactMgr.createFact<UseFact>(*Call, FieldList));
 }
 
 void FactsGenerator::handleLifetimeCaptureBy(const FunctionDecl *FD,
@@ -3162,8 +3197,8 @@ void FactsGenerator::handleFunctionCall(const Expr *Call,
   handleMovedArgsInCall(FD, Args);
   handleImplicitObjectFieldUses(Call, FD);
   handleLifetimeCaptureBy(FD, Args);
-  handleAllocatingCall(Call, FD);
   handleFreeingCall(Call, FD, Args);
+  handleAllocatingCall(Call, FD);
   if (SafeCXX)
     handleSafeCXXViewContainerCall(Call, FD, Args, ViewContainerStep::Add);
   if (SafeCXX && handleSafeCXXTrustedCall(Call, FD, Args, CallList))

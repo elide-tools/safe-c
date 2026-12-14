@@ -5,6 +5,8 @@ set_property(DIRECTORY PROPERTY LLDB_TOLERATED_PLUGIN_DEPENDENCIES
 )
 
 add_lldb_library(lldbPluginTypeSystemSwift PLUGIN
+  DWARFASTParserSwift.cpp
+  DWARFASTParserSwiftDescriptorFinder.cpp
   LLDBExplicitModuleLoader.cpp
   LLDBImplicitModuleLoader.cpp
   SwiftDWARFImporterForClangTypes.cpp
@@ -18,6 +20,18 @@ add_lldb_library(lldbPluginTypeSystemSwift PLUGIN
     lldbTarget
     lldbUtility
     lldbPluginExpressionParserSwift
+    lldbPluginSymbolFileDWARF
+
+  SWIFT_LIBS
+    swiftAST
+    swiftASTSectionImporter
+    swiftBasic
+    swiftClangImporter
+    swiftDemangling
+    swiftFrontend
+    swiftRemoteInspection
+    swiftSIL
+    swiftSerialization
 
   LINK_COMPONENTS
     Support

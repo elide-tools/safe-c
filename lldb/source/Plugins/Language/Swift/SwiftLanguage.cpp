@@ -35,6 +35,7 @@
 
 #include "LogChannelSwift.h"
 #include "ObjCRuntimeSyntheticProvider.h"
+#include "SwiftExpressionOptions.h"
 #include "SwiftFormatters.h"
 
 #include <cassert>
@@ -1157,8 +1158,8 @@ class ValueObjectWrapperSyntheticChildren : public SyntheticChildren {
 
     bool MightHaveChildren() override { return true; }
 
-    ConstString GetSyntheticTypeName() override {
-      return m_backend.GetCompilerType().GetTypeName();
+    std::string GetSyntheticTypeName() override {
+      return m_backend.GetCompilerType().GetTypeName().GetStringRef().str();
     }
   };
 
@@ -1598,6 +1599,11 @@ bool SwiftLanguage::IsCategoryApplicable(
          valobj_language == eLanguageTypeObjC_plus_plus;
 }
 
+std::unique_ptr<OptionGroupLanguageExpression>
+SwiftLanguage::CreateExpressionOptions() {
+  return std::make_unique<SwiftExpressionOptions>();
+}
+
 static void SplitDottedName(llvm::StringRef name,
                             std::vector<llvm::StringRef> &parts,
                             char sep = '.') {
@@ -1896,10 +1902,10 @@ SwiftLanguage::GetFormatterPrefixSuffix(llvm::StringRef type_hint) {
 
 DumpValueObjectOptions::DeclPrintingHelper
 SwiftLanguage::GetDeclPrintingHelper() {
-  return [](ConstString type_name, ConstString var_name,
+  return [](llvm::StringRef type_name, llvm::StringRef var_name,
             const DumpValueObjectOptions &options, Stream &stream) -> bool {
-    std::string type_name_str(type_name ? type_name.GetCString() : "");
-    if (type_name) {
+    std::string type_name_str(type_name);
+    if (!type_name.empty()) {
       for (auto iter = type_name_str.find(" *"); iter != std::string::npos;
            iter = type_name_str.find(" *")) {
         type_name_str.erase(iter, 2);
@@ -1913,8 +1919,8 @@ SwiftLanguage::GetDeclPrintingHelper() {
 
     if (!type_name_str.empty())
       stream.Printf("%s ", type_name_str.c_str());
-    if (var_name)
-      stream.Printf("%s =", var_name.GetCString());
+    if (!var_name.empty())
+      stream.Printf("%s =", var_name.str().c_str());
     else if (!options.m_hide_name)
       stream.Printf(" =");
 
@@ -2732,9 +2738,28 @@ FindParentOfClosureWithVariable(llvm::StringRef variable_name,
   }
   return nullptr;
 }
+
+/// Returns true if a variable named `name` is visible at the location `sc`
+/// describes.
+static bool IsVariableInScope(llvm::StringRef name, const SymbolContext &sc) {
+  if (!sc.block)
+    return false;
+  VariableList variables;
+  sc.block->AppendVariables(
+      /*can_create=*/true, /*get_parent_variables=*/true,
+      /*stop_if_block_is_inlined_function=*/true,
+      [&](Variable *var) { return var->GetName().GetStringRef() == name; },
+      &variables);
+  return !variables.Empty();
+}
+
 std::string
 SwiftLanguage::GetMissingVariableDiagnostic(llvm::StringRef name,
                                             const SymbolContext &sc) const {
+  // A variable the frame defines was captured, so it is missing from the
+  // expression for some other reason.
+  if (IsVariableInScope(name, sc))
+    return {};
   Function *parent_func = FindParentOfClosureWithVariable(name, sc);
   if (!parent_func)
     return {};

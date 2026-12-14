@@ -2,6 +2,7 @@
 
 # Configuration file for the 'lit' test runner.
 
+import atexit
 import os
 import platform
 import shlex
@@ -359,6 +360,9 @@ if is_configured("test_swift_compiler"):
         os.path.dirname(config.test_swift_compiler), "..", "lib", "swift"
     )
 
+if is_configured("fortran_test_compiler"):
+    dotest_cmd += ["--fortran-compiler", config.fortran_test_compiler]
+
 if is_configured("dsymutil"):
     dotest_cmd += ["--dsymutil", config.dsymutil]
 
@@ -460,6 +464,10 @@ lldbprewarm.prewarm(lit_config, config)
 
 # testFormat: The test format to use to interpret tests.
 config.test_format = lldbtest.LLDBTest(dotest_cmd)
+
+# lit has no end-of-run hook, so print the per debug info variant summary once
+# lit is done (and has printed its own summary).
+atexit.register(lldbtest.print_debug_info_report)
 
 # Propagate TERM or default to vt100.
 config.environment["TERM"] = os.getenv("TERM", default="vt100")

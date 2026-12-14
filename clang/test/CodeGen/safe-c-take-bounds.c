@@ -8,12 +8,12 @@ struct counted { int *_Nullable _Owned __counted_by(n) data; size_t n; };
 struct sized { char *_Nullable _Owned __sized_by_or_null(n) data; int n; };
 int *_Nullable __bidi_indexable take(struct counted *c) { return _Take(c->data); }
 // CHECK-LABEL: define {{.*}} @take(
-// CHECK: [[DATA:%.*]] = getelementptr inbounds nuw %struct.counted, ptr [[C:%.*]], i32 0, i32 0
+// CHECK: [[DATA:%.*]] = getelementptr inbounds nuw i8, ptr [[C:%.*]], i64 0
 // CHECK: [[V:%.*]] = load ptr, ptr [[DATA]]
 // CHECK: store ptr null, ptr [[DATA]]
-// CHECK: [[NP:%.*]] = getelementptr inbounds nuw %struct.counted, ptr {{.*}}, i32 0, i32 1
+// CHECK: [[NP:%.*]] = getelementptr inbounds nuw i8, ptr {{.*}}, i64 8
 // CHECK: [[N:%.*]] = load i64, ptr [[NP]]
-// CHECK: [[UP:%.*]] = getelementptr i32, ptr [[V]], i64 [[N]]
+// CHECK: [[UP:%.*]] = getelementptr [4 x i8], ptr [[V]], i64 [[N]]
 // CHECK: [[ISNULL:%.*]] = icmp eq ptr [[V]], null
 // CHECK: [[UPPER:%.*]] = select i1 [[ISNULL]], ptr [[V]], ptr [[UP]]
 // CHECK: store ptr [[V]]

@@ -35,7 +35,7 @@ ValueObjectDynamicValue::ValueObjectDynamicValue(
     ValueObject &parent, lldb::DynamicValueType use_dynamic)
     : ValueObject(parent), m_address(), m_dynamic_type_info(),
       m_use_dynamic(use_dynamic) {
-  SetName(parent.GetName());
+  SetName(parent.GetName().str());
 }
 
 CompilerType ValueObjectDynamicValue::GetCompilerTypeImpl() {
@@ -53,7 +53,7 @@ ConstString ValueObjectDynamicValue::GetTypeName() {
   const bool success = UpdateValueIfNeeded(false);
   if (success) {
     if (m_dynamic_type_info.HasType())
-      return GetCompilerType().GetTypeName();
+      return ConstString(GetCompilerType().GetTypeName());
     if (m_dynamic_type_info.HasName())
       return m_dynamic_type_info.GetName();
   }
@@ -72,7 +72,7 @@ ConstString ValueObjectDynamicValue::GetQualifiedTypeName() {
   const bool success = UpdateValueIfNeeded(false);
   if (success) {
     if (m_dynamic_type_info.HasType())
-      return GetCompilerType().GetTypeName();
+      return ConstString(GetCompilerType().GetTypeName());
     if (m_dynamic_type_info.HasName())
       return m_dynamic_type_info.GetName();
   }
@@ -86,7 +86,7 @@ ConstString ValueObjectDynamicValue::GetDisplayTypeName() {
       const SymbolContext *sc = nullptr;
       if (GetFrameSP())
         sc = &GetFrameSP()->GetSymbolContext(eSymbolContextFunction);
-      return GetCompilerType().GetDisplayTypeName(sc);
+      return ConstString(GetCompilerType().GetDisplayTypeName(sc));
     }
     if (m_dynamic_type_info.HasName())
       return m_dynamic_type_info.GetName();
@@ -201,9 +201,8 @@ bool ValueObjectDynamicValue::UpdateValue() {
   m_update_point.SetUpdated();
 
   if (runtime && found_dynamic_type) {
-    if (log)
-      log->Printf("[%s %p] might have a dynamic type", GetName().GetCString(),
-                  (void *)this);
+    LLDB_LOG(log, "[{0} {1}] might have a dynamic type", GetName(),
+             (void *)this);
     if (class_type_or_name.HasType()) {
       // TypeSP are always generated from debug info
       const bool prefer_parent_type = false;
@@ -298,8 +297,8 @@ bool ValueObjectDynamicValue::UpdateValue() {
   m_value.SetValueType(value_type);
 
   if (has_changed_type && log)
-    LLDB_LOGF(log, "[%s %p] has a new dynamic type %s", GetName().GetCString(),
-              static_cast<void *>(this), GetTypeName().GetCString());
+    LLDB_LOG(log, "[{0} {1}] has a new dynamic type {2}", GetName(),
+             static_cast<void *>(this), GetTypeName());
 
   // m_address could be invalid but we could still have a local buffer
   // containing the dynamic value.
