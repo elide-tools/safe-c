@@ -1,8 +1,7 @@
 // A caller may pass two iterators of one container type from the same
 // container (they are taken as a range), so inside the function they may
 // point at the same element: a change through one ends a borrow taken through
-// the other. Reported on Hacker News: foo1(v.begin(), v.begin()) cleared the
-// vector a reference still pointed into.
+// the other.
 // RUN: rm -rf %t && split-file %s %t
 // RUN: %clang_cc1 -std=c++20 -fsyntax-only -fsafe-cxx -isystem %t/sys -verify %t/use.cpp
 
@@ -39,7 +38,6 @@ struct A {
   std::vector<int> m_vec1;
 };
 
-// The reported program.
 template <typename T>
 void foo1(T iter1, T iter2) { // expected-error {{'int_ref1' points into 'iter1', which a later call may move or free before 'int_ref1' is used}} \
                               // expected-error {{'int_ref1' points into 'iter2', which a later call may move or free before 'int_ref1' is used}}
