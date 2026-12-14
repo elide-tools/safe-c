@@ -1898,9 +1898,10 @@ void FunctionCheck::alloca_(cir::AllocaOp Op) {
       KV.second.Why = "its variable's scope ended";
     }
   Var X;
-  // CIR marks the return value slot with return_slot and leaves it unnamed;
-  // the rest of this pass knows it by its old name.
-  X.Name = Op.getReturnSlot() ? std::string("__retval") : Op.getName().str();
+  // elide/23.x: LLVM 23's CIR has no return_slot marker on cir.alloca; the
+  // return value slot is still named "__retval", the name the rest of this
+  // pass knows it by.
+  X.Name = Op.getName().str();
   X.Pointer = isPtr(T);
   const ParmVarDecl *Parm = nullptr;
   for (const ParmVarDecl *P : FD->parameters())
@@ -4055,13 +4056,9 @@ void Consumer::HandleTranslationUnit(ASTContext &Ctx) {
   SmallVector<cir::FuncOp, 32> Fns;
   SmallVector<std::pair<cir::FuncOp, const FunctionDecl *>, 8> Trials;
   // '_When' and other 'annotate' attributes name a place; they do nothing to it.
-  Gen.getModule().walk([](mlir::Operation *Op) {
-    if (auto P = mlir::dyn_cast<cir::PtrAnnotationOp>(Op)) {
-      P.getResult().replaceAllUsesWith(P.getAddr());
-      P.erase();
-    } else if (mlir::isa<cir::VarAnnotationOp>(Op))
-      Op->erase();
-  });
+  // elide/23.x: LLVM 23's CIRGen emits no cir.ptr_annotation /
+  // cir.var_annotation (it skips field annotations under -fsafe-c, see
+  // CIRGenFunction::emitLValueForField), so there is nothing to strip here.
   // A result kept past the end of the temporaries in its expression: stored
   // once, by the compiler, and only read after that.
   Gen.getModule().walk([](cir::FuncOp F) {

@@ -641,7 +641,10 @@ LValue CIRGenFunction::emitLValueForField(LValue base, const FieldDecl *field) {
     fieldType = fieldType->getPointeeType();
   }
 
-  if (field->hasAttr<AnnotateAttr>()) {
+  // elide/23.x: Safe C's ownership check builds CIR only to analyse it and
+  // ignores 'annotate' on fields (upstream strips the cir.ptr_annotation ops
+  // that LLVM main emits), so under -fsafe-c the annotation is not emitted.
+  if (field->hasAttr<AnnotateAttr>() && !getLangOpts().SafeC) {
     cgm.errorNYI(field->getSourceRange(), "emitLValueForField: AnnotateAttr");
     return LValue();
   }

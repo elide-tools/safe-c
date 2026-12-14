@@ -1482,8 +1482,9 @@ static bool isProjectionParam(const TemplateTypeParmDecl *TP) {
 static std::optional<unsigned>
 sentinelIteratorIndex(const TemplateTypeParmDecl *TP) {
   const TypeConstraint *TC = TP ? TP->getTypeConstraint() : nullptr;
-  const TemplateDecl *CD =
-      TC ? TC->getNamedConcept().getAsTemplateDecl() : nullptr;
+  // elide/23.x: TypeConstraint::getNamedConcept() returns a TemplateDecl * in
+  // LLVM 23 (a TemplateName on main).
+  const TemplateDecl *CD = TC ? TC->getNamedConcept() : nullptr;
   if (!CD || !CD->getIdentifier())
     return std::nullopt;
   StringRef C = CD->getName();
